@@ -1,0 +1,15 @@
+name = "github-poster-muse"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# 監査ログ用 KV (任意。作成後に id を入れる。未設定でも console ログのみで動作)
+# [[kv_namespaces]]
+# binding = "AUDIT"
+# id = "<kv namespace id>"
+
+[vars]
+AGENT_NAME = "muse"
+ALLOWED_REPOS = "the9ball/.dotfiles"
+# GITHUB_APP_ID / GITHUB_INSTALLATION_ID は vars か secret、
+# GITHUB_APP_PRIVATE_KEY と AGENT_TOKEN は必ず secret で設定する (平文で置かない)。
