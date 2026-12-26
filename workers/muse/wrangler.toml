@@ -11,6 +11,7 @@ workers_dev = true
 [vars]
 AGENT_NAME = "muse"
 ALLOWED_REPOS = "the9ball/.dotfiles,the9ball/github-poster-mcp"
+GITHUB_APP_ID = "6405395"
 # GITHUB_APP_ID / GITHUB_INSTALLATION_ID は vars か secret、
 # GITHUB_APP_PRIVATE_KEY と AGENT_TOKEN は必ず secret で設定する (平文で置かない)。
 
