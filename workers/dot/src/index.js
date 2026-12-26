@@ -1,9 +1,25 @@
-// github-poster-mcp: 投稿専用 MCP Worker (PoC)
-// エージェントは Bearer トークンで認証し、MCP tools/call 経由で GitHub への
-// コメント投稿だけを依頼する。GitHub App の秘密鍵は Worker の secret にのみ置く。
+// github-poster-mcp (dot): 投稿専用 MCP Worker
+// ChatGPT (Dot) のカスタム MCP コネクタから OAuth 2.1 で接続し、MCP tools/call
+// 経由で GitHub へのコメント投稿だけを依頼する。認可サーバーはこの Worker 自身が
+// @cloudflare/workers-oauth-provider で担い、上流の本人確認は GitHub OAuth App で
+// 行う (許可ログインは env.ALLOWED_GITHUB_LOGINS のみ)。GitHub App の秘密鍵は
+// Worker の secret にのみ置く。
 //
-// PoC スコープ: App 1 つ (Muse) / ツール 1 本 (github_post_comment) /
 // 対象リポジトリは env.ALLOWED_REPOS (カンマ区切り) の allowlist 制。
+// 認可フロー: GET /authorize (同意画面) -> POST /authorize (GitHub へリダイレクト)
+// -> GET /callback (code 交換 + ログイン照合) -> クライアントへ code 発行。
+// /mcp は OAuthProvider が発行したアクセストークン必須 (Bearer 併用はしない)。
+
+import OAuthProvider, { AuthorizationError, authorizationErrorRedirect } from "@cloudflare/workers-oauth-provider";
+
+// デプロイ先オリジン。発行トークンの audience はこのオリジンの /mcp に束縛される。
+// カスタムドメインへ移す場合はここを変更し、GitHub OAuth App の callback も合わせる。
+const WORKER_ORIGIN = "https://github-poster-dot.shaula-756.workers.dev";
+const GITHUB_AUTHORIZE_URL = "https://github.com/login/oauth/authorize";
+const GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token";
+const GITHUB_USER_URL = "https://api.github.com/user";
+const GITHUB_SCOPE = "read:user"; // 本人確認 (login の取得) だけに使う
+const POST_SCOPE = "poster:post";
 
 const TOKEN_CACHE = { token: null, expiresAt: 0 };
 
@@ -43,6 +59,11 @@ function b64url(data) {
   return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+async function s256(text) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return b64url(digest);
+}
+
 async function signJwt(env) {
   const now = Math.floor(Date.now() / 1000);
   const header = b64url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
@@ -79,7 +100,7 @@ async function getInstallationToken(env) {
 }
 
 // ---- ツール実装 ----
-async function toolPostComment(env, args) {
+async function toolPostComment(env, args, props) {
   const allowed = (env.ALLOWED_REPOS || "").split(",").map((s) => s.trim()).filter(Boolean);
   const { repo, number, body, task_id } = args || {};
   if (!allowed.includes(repo)) throw new Error(`repo not in allowlist: ${repo}`);
@@ -94,7 +115,7 @@ async function toolPostComment(env, args) {
   const data = await res.json();
   if (!res.ok) throw new Error(`github comment failed: ${res.status} ${JSON.stringify(data).slice(0, 300)}`);
   // 監査ログはメタデータのみ (本文は残さない)。KV binding があれば永続化、なければ console。
-  const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "muse", repo, number, comment_id: data.id, url: data.html_url, task_id: task_id || null };
+  const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "dot", repo, number, comment_id: data.id, url: data.html_url, task_id: task_id || null, oauth_login: (props && props.login) || null };
   console.log(JSON.stringify({ audit }));
   if (env.AUDIT) { try { await env.AUDIT.put(`audit:${audit.ts}:${data.id}`, JSON.stringify(audit)); } catch (_) { /* PoC: 失敗しても投稿は成立扱い */ } }
   return { id: data.id, url: data.html_url, user: data.user && data.user.login };
@@ -118,13 +139,13 @@ const TOOLS = [{
 function jsonRpcResult(id, result) { return { jsonrpc: "2.0", id, result }; }
 function jsonRpcError(id, code, message) { return { jsonrpc: "2.0", id, error: { code, message } }; }
 
-async function handleMcp(env, req) {
+async function handleMcp(env, req, props) {
   const msg = await req.json();
   if (msg.method === "initialize") {
     return jsonRpcResult(msg.id, {
       protocolVersion: "2025-03-26",
       capabilities: { tools: {} },
-      serverInfo: { name: "github-poster-mcp", version: "0.1.0" },
+      serverInfo: { name: "github-poster-mcp", version: "0.2.0" },
     });
   }
   if (msg.method === "ping") return jsonRpcResult(msg.id, {});
@@ -134,7 +155,7 @@ async function handleMcp(env, req) {
     const { name, arguments: args } = msg.params || {};
     try {
       if (name !== "github_post_comment") throw new Error(`unknown tool: ${name}`);
-      const out = await toolPostComment(env, args);
+      const out = await toolPostComment(env, args, props);
       return jsonRpcResult(msg.id, { content: [{ type: "text", text: JSON.stringify(out) }] });
     } catch (e) {
       return jsonRpcResult(msg.id, { content: [{ type: "text", text: String(e && e.message || e) }], isError: true });
@@ -143,16 +164,166 @@ async function handleMcp(env, req) {
   return jsonRpcError(msg.id, -32601, `method not found: ${msg.method}`);
 }
 
-export default {
-  async fetch(req, env) {
+// /mcp の実処理。ここへ来る時点で OAuthProvider がアクセストークンを検証済みで、
+// 認可時に保存した props (GitHub ログイン) が ctx.props で渡る。
+const McpApiHandler = {
+  async fetch(req, env, ctx) {
     const url = new URL(req.url);
-    if (url.pathname === "/health") return new Response("ok", { status: 200 });
     if (url.pathname !== "/mcp" || req.method !== "POST") return new Response("not found", { status: 404 });
-    // エージェント認証: Bearer トークン必須 (PoC は単一エージェント。複数化時はトークン→App の対応表にする)
-    const auth = req.headers.get("Authorization") || "";
-    if (!env.AGENT_TOKEN || auth !== `Bearer ${env.AGENT_TOKEN}`) return new Response("unauthorized", { status: 401 });
-    const res = await handleMcp(env, req);
+    const res = await handleMcp(env, req, ctx && ctx.props);
     if (res === null) return new Response(null, { status: 202 });
     return new Response(JSON.stringify(res), { status: 200, headers: { "Content-Type": "application/json" } });
   },
 };
+
+// ---- GitHub OAuth (上流 IdP) ----
+
+function allowedLogins(env) {
+  return (env.ALLOWED_GITHUB_LOGINS || "the9ball").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+}
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
+// 最小限の同意画面。クライアント由来の文字列はすべてエスケープして出す。
+function consentPageHtml(details, handle) {
+  const scopes = details.scope && details.scope.length ? details.scope : [POST_SCOPE];
+  const scopeBoxes = scopes.map((s) =>
+    `<label><input type="checkbox" name="scope" value="${escapeHtml(s)}" checked> ${escapeHtml(s)}</label>`
+  ).join("<br>");
+  const origin = details.clientDomain
+    ? `<p>Published by <strong>${escapeHtml(details.clientDomain)}</strong>.</p>`
+    : "<p>This app registered itself; its name is not verified.</p>";
+  const loopback = details.redirectIsLoopback
+    ? "<p><strong>This sends access to an app on your computer.</strong> Continue only if you just started signing in from it.</p>"
+    : "";
+  return `<!doctype html>
+<meta charset="utf-8">
+<title>Authorize ${escapeHtml(details.clientName)}</title>
+<h1>Allow ${escapeHtml(details.clientName)} to post GitHub comments as the dot agent?</h1>
+${origin}
+<p>Access will be sent to <strong>${escapeHtml(details.redirectHost)}</strong>.</p>
+${loopback}
+<p>You will be redirected to GitHub to sign in. Only allowlisted GitHub accounts can complete this authorization.</p>
+<form method="post">
+  <input type="hidden" name="handle" value="${escapeHtml(handle)}">
+  ${scopeBoxes}
+  <p><button name="decision" value="approve">Sign in with GitHub and allow</button> <button name="decision" value="deny">Deny</button></p>
+</form>`;
+}
+
+async function handleAuthorizeGet(req, env) {
+  const oauth = env.OAUTH_PROVIDER;
+  const authRequest = await oauth.parseAuthRequest(req);
+  const details = await oauth.describeConsent(authRequest);
+  const consent = await oauth.beginConsent(authRequest);
+  consent.headers.set("Content-Type", "text/html; charset=utf-8");
+  return new Response(consentPageHtml(details, consent.handle), { headers: consent.headers });
+}
+
+async function handleAuthorizePost(req, env) {
+  const oauth = env.OAUTH_PROVIDER;
+  const form = await req.formData();
+  const handle = String(form.get("handle") || "");
+  if (form.get("decision") !== "approve") {
+    const denied = await oauth.denyConsent(req, handle);
+    return new Response(null, { status: 302, headers: denied.headers });
+  }
+  const scope = form.getAll("scope").map(String);
+  const approved = await oauth.approveConsent(req, handle, scope.length ? { scope } : {});
+  // 上流 (GitHub) 用の PKCE verifier はサーバー側にだけ保持し、GitHub へは challenge だけ送る。
+  const verifier = crypto.randomUUID() + crypto.randomUUID();
+  const { state, headers } = await oauth.beginUpstream(approved.request, { data: { verifier }, headers: approved.headers });
+  const gh = new URL(GITHUB_AUTHORIZE_URL);
+  gh.searchParams.set("client_id", env.GITHUB_CLIENT_ID);
+  gh.searchParams.set("redirect_uri", new URL("/callback", req.url).toString());
+  gh.searchParams.set("scope", GITHUB_SCOPE);
+  gh.searchParams.set("state", state);
+  gh.searchParams.set("code_challenge", await s256(verifier));
+  gh.searchParams.set("code_challenge_method", "S256");
+  headers.set("Location", gh.toString());
+  return new Response(null, { status: 302, headers });
+}
+
+async function handleCallback(req, env) {
+  const oauth = env.OAUTH_PROVIDER;
+  const { request: original, data, headers } = await oauth.finishUpstream(req);
+  const fail = (code, description) => {
+    headers.set("Location", authorizationErrorRedirect(original, code, description));
+    return new Response(null, { status: 302, headers });
+  };
+  const params = new URL(req.url).searchParams;
+  if (params.get("error")) return fail("access_denied", "GitHub sign-in was declined or failed");
+  const code = params.get("code");
+  if (!code) return fail("invalid_request", "missing code from GitHub");
+  const { GITHUB_CLIENT_SECRET: clientSecret } = env;
+  // クライアント認証は Basic 認証で渡す (GitHub の token エンドポイントが対応)。
+  const basic = btoa(`${env.GITHUB_CLIENT_ID}:${clientSecret}`);
+  const tokenRes = await fetch(GITHUB_TOKEN_URL, {
+    method: "POST",
+    headers: { Authorization: `Basic ${basic}`, Accept: "application/json", "Content-Type": "application/json", "User-Agent": "github-poster-mcp" },
+    body: JSON.stringify({
+      client_id: env.GITHUB_CLIENT_ID,
+      code,
+      redirect_uri: new URL("/callback", req.url).toString(),
+      code_verifier: data && data.verifier,
+    }),
+  });
+  const tokenData = await tokenRes.json().catch(() => ({}));
+  if (!tokenRes.ok || !tokenData.access_token) return fail("server_error", "GitHub token exchange failed");
+  const userRes = await fetch(GITHUB_USER_URL, {
+    headers: { Authorization: `Bearer ${tokenData.access_token}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp" },
+  });
+  if (!userRes.ok) return fail("server_error", "GitHub user lookup failed");
+  const user = await userRes.json();
+  const login = String(user.login || "");
+  if (!login || !allowedLogins(env).includes(login.toLowerCase())) {
+    return fail("access_denied", "This GitHub account is not on the allowlist");
+  }
+  const { redirectTo } = await oauth.completeAuthorization({
+    request: original,
+    userId: login,
+    metadata: {},
+    scope: original.scope,
+    props: { login },
+  });
+  headers.set("Location", redirectTo);
+  return new Response(null, { status: 302, headers });
+}
+
+// OAuth エンドポイントと /mcp 以外はここで処理する (/authorize 系と /callback、/health)。
+const DefaultHandler = {
+  async fetch(req, env) {
+    const url = new URL(req.url);
+    if (url.pathname === "/health") return new Response("ok", { status: 200 });
+    try {
+      if (url.pathname === "/authorize" && req.method === "GET") return await handleAuthorizeGet(req, env);
+      if (url.pathname === "/authorize" && req.method === "POST") return await handleAuthorizePost(req, env);
+      if (url.pathname === "/callback" && req.method === "GET") return await handleCallback(req, env);
+      return new Response("not found", { status: 404 });
+    } catch (e) {
+      // redirectUri を持つ検証失敗だけクライアントへ返し、それ以外はローカルで表示する。
+      if (e instanceof AuthorizationError && e.redirectTo) return Response.redirect(e.redirectTo, 302);
+      if (e instanceof AuthorizationError) {
+        return new Response(e.description || "authorization error", { status: 400, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+      }
+      throw e;
+    }
+  },
+};
+
+export default new OAuthProvider({
+  apiRoute: "/mcp",
+  apiHandler: McpApiHandler,
+  defaultHandler: DefaultHandler,
+  authorizeEndpoint: "/authorize",
+  tokenEndpoint: "/oauth/token",
+  clientRegistrationEndpoint: "/oauth/register",
+  scopesSupported: [POST_SCOPE, "offline_access"],
+  requiredScopes: [POST_SCOPE],
+  resourceMetadata: {
+    resource: `${WORKER_ORIGIN}/mcp`,
+    authorization_servers: [WORKER_ORIGIN],
+  },
+});
