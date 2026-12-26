@@ -19,6 +19,7 @@ AGENT_NAME = "dot"
 ALLOWED_REPOS = "the9ball/.dotfiles"
 # GitHub OAuth で認可を許可するログイン (カンマ区切り)
 ALLOWED_GITHUB_LOGINS = "the9ball"
+GITHUB_APP_ID = "6405974"
 # GITHUB_APP_ID / GITHUB_INSTALLATION_ID は vars か secret、
 # GITHUB_APP_PRIVATE_KEY は必ず secret で設定する (平文で置かない)。
 # GitHub OAuth App の GITHUB_CLIENT_ID は vars か secret、
