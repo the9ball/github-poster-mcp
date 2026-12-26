@@ -13,3 +13,8 @@ AGENT_NAME = "muse"
 ALLOWED_REPOS = "the9ball/.dotfiles"
 # GITHUB_APP_ID / GITHUB_INSTALLATION_ID は vars か secret、
 # GITHUB_APP_PRIVATE_KEY と AGENT_TOKEN は必ず secret で設定する (平文で置かない)。
+
+# PR プレビュー用 (wrangler preview が要求するため。App ID は公開情報)
+[previews]
+[previews.vars]
+GITHUB_APP_ID = "6405395"
