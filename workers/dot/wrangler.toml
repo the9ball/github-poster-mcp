@@ -28,3 +28,5 @@ ALLOWED_GITHUB_LOGINS = "the9ball"
 [previews]
 [previews.vars]
 GITHUB_APP_ID = "6405974"
+
+# プレビューブランチのビルド有効化に合わせて疎通確認用コメント
