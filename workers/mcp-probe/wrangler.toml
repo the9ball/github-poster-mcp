@@ -1,7 +1,0 @@
-name = "mcp-probe"
-main = "src/index.js"
-compatibility_date = "2026-12-01"
-workers_dev = true
-
-# Worker Previews 用 (空でよい。土台設定として main に置く)
-[previews]
