@@ -4,10 +4,10 @@ compatibility_date = "2026-12-01"
 workers_dev = true
 
 # OAuth 認可層 (workers-oauth-provider) が認可コード・トークンの保存に使う KV。
-# id はプレースホルダ。KV 名前空間 OAUTH_KV を作成したら実 id に差し替えること。
+# id は作成済みの OAUTH_KV 名前空間 (github-poster-dot-oauth)。
 [[kv_namespaces]]
 binding = "OAUTH_KV"
-id = "00000000000000000000000000000000"
+id = "4e97aa82f2364a6d844f2305ab477c62"
 
 # 監査ログ用 KV (任意。作成後に id を入れる。未設定でも console ログのみで動作)
 # [[kv_namespaces]]
