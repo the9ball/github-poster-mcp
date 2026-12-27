@@ -168,4 +168,24 @@ await assert.rejects(
 globalThis.fetch = originalFetch;
 console.log("unknown outcome error PASS");
 
+// ---- 5xx 応答 (JSON) も結果不明として案内する: 4xx では案内しない ----
+globalThis.fetch = async (url, opts = {}) => {
+  if (url.endsWith("/issues")) return jsonResponse(502, { message: "Bad Gateway" });
+  return originalFetch(url, opts);
+};
+await assert.rejects(
+  () => toolCreateIssue(env, { repo: "the9ball/.dotfiles", title: "t", body: "b", ...DECL }),
+  /check before retrying/
+);
+globalThis.fetch = async (url, opts = {}) => {
+  if (url.endsWith("/issues")) return jsonResponse(422, { message: "Validation Failed" });
+  return originalFetch(url, opts);
+};
+await assert.rejects(
+  () => toolCreateIssue(env, { repo: "the9ball/.dotfiles", title: "t", body: "b", ...DECL }),
+  (e) => { assert.ok(!e.message.includes("check before retrying"), "no retry hint on 4xx"); return true; }
+);
+globalThis.fetch = originalFetch;
+console.log("5xx retry hint PASS");
+
 console.log("create-tools test PASS (all)");

@@ -176,7 +176,11 @@ async function postToGitHub(env, path, payload, what) {
     // そのまま再試行すると二重に作成されるため、確認を促す文言を含める。
     throw new Error(`github ${what}: the request was sent but the outcome is unknown (${e.message}); it may already have been created, so check before retrying`);
   }
-  if (!res.ok) throw new Error(`github ${what} failed: ${res.status} ${JSON.stringify(data).slice(0, 300)}`);
+  if (!res.ok) {
+    // A 5xx response does not prove that nothing was created.
+    const hint = res.status >= 500 ? "; it may already have been created, so check before retrying" : "";
+    throw new Error(`github ${what} failed: ${res.status} ${JSON.stringify(data).slice(0, 300)}${hint}`);
+  }
   return data;
 }
 
