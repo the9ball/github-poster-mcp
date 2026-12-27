@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # Only pull requests cancel superseded runs; in-progress runs from
+  # pushes to main are not cancelled.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: syntax-tests-secrets
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The gitleaks step scans the full git history.
+          fetch-depth: 0
+          # Later steps only read the working tree; they need no git
+          # credentials.
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          # No dependencies to cache; keep it off even if a package.json
+          # later declares a package manager.
+          package-manager-cache: false
+
+      - name: Syntax check (all workers)
+        run: |
+          status=0
+          count=0
+          while IFS= read -r -d '' f; do
+            count=$((count + 1))
+            echo "node --check $f"
+            node --check "$f" || status=1
+          done < <(find workers -path '*/node_modules' -prune -o -type f \( -name '*.js' -o -name '*.mjs' \) -print0)
+          echo "checked $count files"
+          if [ "$count" -eq 0 ]; then
+            echo "no JavaScript files found under workers/" >&2
+            exit 1
+          fi
+          exit $status
+
+      # The keyconv tests read src/index.js as text and use only Node
+      # built-ins, so they run without installing worker dependencies.
+      - name: Worker tests
+        run: |
+          ran=0
+          for d in workers/*/; do
+            if [ -f "$d/package.json" ]; then
+              ran=$((ran + 1))
+              (cd "$d" && npm test)
+            fi
+          done
+          echo "ran tests in $ran worker(s)"
+          if [ "$ran" -eq 0 ]; then
+            echo "no worker package.json found" >&2
+            exit 1
+          fi
+
+      - name: Secret scan (gitleaks)
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        run: |
+          curl -fsSL --retry 3 -o /tmp/gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks git --redact .
+
+  # Keep a stable required check; every dependency must explicitly succeed.
+  ci-required:
+    if: ${{ always() }}
+    needs: [check]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      # Require at least one dependency; skipped and cancelled results must fail.
+      - name: Require successful checks
+        shell: bash
+        env:
+          JOB_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          printf '%s\n' "$JOB_RESULTS" | jq --exit-status 'length > 0 and all(.[]; .result == "success")'
