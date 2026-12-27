@@ -48,6 +48,7 @@ let issueGetOverride = null;
 let addLabelsOverride = null;
 let removeLabelOverride = null;
 let createLabelOverride = null;
+let labelGetOverride = null;
 function jsonResponse(status, obj) {
   return { ok: status >= 200 && status < 300, status, json: async () => obj, text: async () => JSON.stringify(obj) };
 }
@@ -68,11 +69,14 @@ globalThis.fetch = async (url, opts = {}) => {
   if (url === "https://api.github.com/repos/the9ball/.dotfiles/issues/42/labels" && method === "POST") {
     if (addLabelsOverride) return addLabelsOverride(JSON.parse(opts.body));
     const requested = JSON.parse(opts.body).labels;
-    // GitHub の挙動: 存在しないラベル名が 1 件でもあれば 422 で全体が失敗する
-    if (requested.some((n) => !store.repoLabels[n.toLowerCase()])) {
-      return jsonResponse(422, { message: "Validation Failed: label does not exist" });
-    }
+    // GitHub の挙動: 存在しないラベル名は自動で作られて付く (公式の
+    // actions/labeler は付与 API だけを呼び、README では issues: write で
+    // 存在しないラベルを作れるとしている)。ツール側の事前照会がなければ
+    // 存在しない名前でも成功してしまう形を再現する。
     for (const n of requested) {
+      if (!store.repoLabels[n.toLowerCase()]) {
+        store.repoLabels[n.toLowerCase()] = { id: nextLabelId++, name: n, color: "ededed", description: null };
+      }
       const found = store.repoLabels[n.toLowerCase()];
       if (!store.issueLabels.some((l) => l.name.toLowerCase() === found.name.toLowerCase())) {
         store.issueLabels.push({ ...found });
@@ -91,6 +95,7 @@ globalThis.fetch = async (url, opts = {}) => {
   }
   const labelMatch = url.match(/^https:\/\/api\.github\.com\/repos\/the9ball\/\.dotfiles\/labels\/(.+)$/);
   if (labelMatch && method === "GET") {
+    if (labelGetOverride) return labelGetOverride();
     const found = store.repoLabels[decodeURIComponent(labelMatch[1]).toLowerCase()];
     if (!found) return jsonResponse(404, { message: "Not Found" });
     return jsonResponse(200, { ...found });
@@ -146,14 +151,25 @@ assert.equal(labelPostCalls().length, 0);
 assert.equal(auditPuts.length, 0);
 console.log("add labels idempotent PASS");
 
-// ---- ラベル付与: 存在しないラベル名は GitHub のエラーとして返し、黙って作らない ----
+// ---- ラベル付与: 存在しないラベル名は事前照会で拒否し、付与 API を呼ばず、監査も書かない ----
 resetStore();
 calls.length = 0;
+auditPuts.length = 0;
 await assert.rejects(
-  () => toolAddLabels(env, { repo: "the9ball/.dotfiles", number: 42, labels: ["no-such-label"] }),
-  /label addition failed: 422/
+  () => toolAddLabels(envAudit, { repo: "the9ball/.dotfiles", number: 42, labels: ["no-such-label"] }),
+  /do not exist in the repository/
 );
+assert.equal(labelPostCalls().length, 0);
+assert.equal(auditPuts.length, 0);
 assert.ok(!("no-such-label" in store.repoLabels));
+assert.deepEqual(store.issueLabels.map((l) => l.name), ["bug", "muse-watch"]);
+// 存在する名前としない名前が混ざった場合も、全体を拒否して何も付けない
+await assert.rejects(
+  () => toolAddLabels(envAudit, { repo: "the9ball/.dotfiles", number: 42, labels: ["enhancement", "no-such-label"] }),
+  /do not exist in the repository/
+);
+assert.equal(labelPostCalls().length, 0);
+assert.equal(auditPuts.length, 0);
 assert.deepEqual(store.issueLabels.map((l) => l.name), ["bug", "muse-watch"]);
 console.log("add labels nonexistent PASS");
 
@@ -392,6 +408,97 @@ await assert.rejects(
   /label state is unknown/
 );
 console.log("create label malformed existing description PASS");
+
+// ---- ラベル付与: 存在確認の照会が失敗したら書き込まず、監査も書かない ----
+resetStore();
+calls.length = 0;
+auditPuts.length = 0;
+labelGetOverride = () => jsonResponse(500, { message: "Internal Server Error" });
+await assert.rejects(
+  () => toolAddLabels(envAudit, { repo: "the9ball/.dotfiles", number: 42, labels: ["enhancement"] }),
+  /label lookup failed: 500/
+);
+labelGetOverride = () => { throw new Error("network down"); };
+await assert.rejects(
+  () => toolAddLabels(envAudit, { repo: "the9ball/.dotfiles", number: 42, labels: ["enhancement"] }),
+  /label state is unknown/
+);
+labelGetOverride = null;
+assert.equal(labelPostCalls().length, 0);
+assert.equal(auditPuts.length, 0);
+assert.deepEqual(store.issueLabels.map((l) => l.name), ["bug", "muse-watch"]);
+console.log("add labels lookup failure PASS");
+
+// ---- ラベル作成: 既存ラベルの照会が失敗・確認できない場合は作らず、監査も書かない ----
+resetStore();
+calls.length = 0;
+auditPuts.length = 0;
+labelGetOverride = () => jsonResponse(403, { message: "Forbidden" });
+await assert.rejects(
+  () => toolCreateLabel(envAudit, { repo: "the9ball/.dotfiles", name: "probe2-label", color: "aabbcc" }),
+  /label lookup failed: 403/
+);
+labelGetOverride = () => jsonResponse(200, { id: 77, name: "other-name", color: "aabbcc", description: null });
+await assert.rejects(
+  () => toolCreateLabel(envAudit, { repo: "the9ball/.dotfiles", name: "probe2-label", color: "aabbcc" }),
+  /label state is unknown/
+);
+labelGetOverride = null;
+assert.equal(labelCreateCalls().length, 0);
+assert.equal(auditPuts.length, 0);
+assert.ok(!("probe2-label" in store.repoLabels));
+console.log("create label lookup failure PASS");
+
+// ---- ラベル名の大文字小文字を区別しない同一性 (付与・取り外し・作成) ----
+resetStore();
+calls.length = 0;
+// 付与: 大文字違いで既に付いている名前は冪等 (POST しない)
+const addedCase = await toolAddLabels(envAudit, { repo: "the9ball/.dotfiles", number: 42, labels: ["BUG"] });
+assert.equal(addedCase.changed, false);
+assert.equal(labelPostCalls().length, 0);
+// 取り外し: 大文字違いの名前でも取り外せる
+const removedCase = await toolRemoveLabel(envAudit, { repo: "the9ball/.dotfiles", number: 42, label: "BUG" });
+assert.equal(removedCase.changed, true);
+assert.deepEqual(removedCase.labels, ["muse-watch"]);
+// 作成: 大文字違いの同名・同一属性は冪等 (POST しない)
+const createdCase = await toolCreateLabel(envAudit, {
+  repo: "the9ball/.dotfiles", name: "BUG", color: "D73A4A", description: "Something isn't working",
+});
+assert.equal(createdCase.created, false);
+assert.equal(labelCreateCalls().length, 0);
+console.log("label name case-insensitivity PASS");
+
+// ---- ラベル作成: 応答の色が不一致なら結果不明で、監査も書かない ----
+resetStore();
+auditPuts.length = 0;
+createLabelOverride = () => jsonResponse(201, { id: 559, name: "color-label", color: "000000", description: null });
+await assert.rejects(
+  () => toolCreateLabel(envAudit, { repo: "the9ball/.dotfiles", name: "color-label", color: "aabbcc" }),
+  /outcome is unknown/
+);
+createLabelOverride = null;
+assert.equal(auditPuts.length, 0);
+console.log("create label color verification PASS");
+
+// ---- 対象の番号が応答と一致しない場合は確認できないとして拒否する ----
+resetStore();
+calls.length = 0;
+issueGetOverride = () => jsonResponse(200, {
+  id: 4300, number: 43, html_url: "https://github.com/the9ball/.dotfiles/issues/43",
+  labels: store.issueLabels.map((l) => ({ ...l })),
+});
+await assert.rejects(
+  () => toolAddLabels(env, { repo: "the9ball/.dotfiles", number: 42, labels: ["enhancement"] }),
+  /could not confirm the target/
+);
+await assert.rejects(
+  () => toolRemoveLabel(env, { repo: "the9ball/.dotfiles", number: 42, label: "bug" }),
+  /could not confirm the target/
+);
+issueGetOverride = null;
+assert.equal(labelPostCalls().length, 0);
+assert.equal(labelDeleteCalls().length, 0);
+console.log("target number verification PASS");
 
 // ---- handleMcp の分岐: github_add_labels / github_create_label が実際に届く ----
 resetStore();

@@ -947,8 +947,10 @@ async function toolDeleteBranch(env, args) {
 }
 
 // ---- ラベル付与・取り外し・ラベル作成 ----
-// ラベル付与は、リポジトリに存在しないラベル名を黙って作らない (GitHub の
-// エラーとして返す)。既に付いているラベルは冪等として成功扱いにし、
+// ラベル付与は、付けるラベルがすべてリポジトリに存在することを付与前に
+// 照会で確かめ、存在しない名前があれば何も書き込まずに拒否する (GitHub
+// の付与 API は存在しない名前を自動で作って付ける可能性があるため、
+// API 側の拒否には頼らない)。既に付いているラベルは冪等として成功扱いにし、
 // 結果には対象の現在のラベル一覧を含める。ラベル取り外しも、付いていない
 // ラベルでは何もせず changed: false を返す (冪等)。ラベル作成は、同名の
 // ラベルが既にある場合、属性 (色・説明) が同一なら冪等として成功扱いに
@@ -1030,13 +1032,25 @@ async function toolAddLabels(env, args) {
     // すべて付いているなら何もしない (冪等)。監査ログも書かない。
     return { id: current.id, number, url: current.html_url, labels: attached, added: [], changed: false };
   }
+  // 付与前の存在確認: 付けるラベルがすべてリポジトリに存在することを
+  // 照会で確かめる。1 件でも存在しなければ何も書き込まずに拒否する。
+  // 照会自体が失敗した場合 (404 以外のエラー・不正な応答・通信失敗) は
+  // getLabelOrNull が状態不明として投げるため、そのまま伝播して
+  // 書き込まない (監査ログも書かない)。
+  const missing = [];
+  for (const name of toAdd) {
+    if (!(await getLabelOrNull(env, repo, name))) missing.push(name);
+  }
+  if (missing.length > 0) {
+    throw new Error(`github label addition: label(s) ${missing.map((n) => JSON.stringify(n)).join(", ")} do not exist in the repository; refusing to add labels (nothing was written)`);
+  }
   let data;
   try {
     data = await postToGitHub(env, `/repos/${repo}/issues/${number}/labels`, { labels: requested }, "label addition");
   } catch (e) {
     // postToGitHub の結果不明メッセージは作成系の文言 (created) を含む
     // ため、付与の文言に包み直す (ブランチ削除と同じ扱い)。確定した
-    // 失敗 (存在しないラベル名への 422 等) はそのまま返す。
+    // 失敗 (権限エラー等) はそのまま返す。
     if (/outcome is unknown/.test(e.message)) {
       throw new Error("github label addition: the request was sent but the outcome is unknown; it may already have been applied, so check before retrying");
     }
@@ -1359,7 +1373,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_add_labels",
-  description: "Add labels to a GitHub issue or pull request as this agent's GitHub App bot. repo must be in the Worker's allowlist. Every label name must already exist in the repository: a name that does not exist fails with a GitHub error and is never created implicitly. Labels already attached are idempotent: if every requested label is already attached, nothing changes and the result reports changed: false. The result includes the target's current label names.",
+  description: "Add labels to a GitHub issue or pull request as this agent's GitHub App bot. repo must be in the Worker's allowlist. Every label name is checked against the repository's labels before anything is written: a name that does not exist in the repository is refused and is never created implicitly (the GitHub add-labels API itself may auto-create unknown names, so this tool does not rely on it to refuse). Labels already attached are idempotent: if every requested label is already attached, nothing changes and the result reports changed: false. The result includes the target's current label names.",
   inputSchema: {
     type: "object",
     properties: {
