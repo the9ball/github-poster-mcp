@@ -1,6 +1,7 @@
 // github-poster-mcp: 投稿専用 MCP Worker (PoC)
 // エージェントは Bearer トークンで認証し、MCP tools/call 経由で GitHub への
-// コメント投稿だけを依頼する。GitHub App の秘密鍵は Worker の secret にのみ置く。
+// コメント投稿・Issue / PR 作成・bot 名義コミット・ブランチ作成と、対応範囲の
+// 照会 (読み取り専用) を依頼する。GitHub App の秘密鍵は Worker の secret にのみ置く。
 //
 // PoC スコープ: App 1 つ (Muse) / ツール 6 本 (github_post_comment,
 // github_create_issue, github_create_pull_request, github_create_commit,
