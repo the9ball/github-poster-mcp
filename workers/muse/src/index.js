@@ -869,7 +869,7 @@ async function toolDeleteBranch(env, args) {
   const variables = {
     input: {
       repositoryId: repoData.node_id,
-      refs: [{ name: `refs/heads/${branch}`, afterOid: ZERO_OID, beforeOid: current }],
+      refUpdates: [{ name: `refs/heads/${branch}`, afterOid: ZERO_OID, beforeOid: current }],
     },
   };
   let data;

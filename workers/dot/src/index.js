@@ -572,7 +572,7 @@ async function toolDeleteBranch(env, args, props) {
   const variables = {
     input: {
       repositoryId: repoData.node_id,
-      refs: [{ name: `refs/heads/${branch}`, afterOid: ZERO_OID, beforeOid: current }],
+      refUpdates: [{ name: `refs/heads/${branch}`, afterOid: ZERO_OID, beforeOid: current }],
     },
   };
   const data = await graphqlToGitHub(env, DELETE_BRANCH_MUTATION, variables, "branch deletion");

@@ -91,7 +91,7 @@ globalThis.fetch = async (url, opts = {}) => {
     const payload = JSON.parse(opts.body);
     if (typeof payload.query === "string" && payload.query.includes("updateRefs")) {
       const input = payload.variables.input;
-      const refUpdate = input.refs[0];
+      const refUpdate = input.refUpdates[0];
       const branch = refUpdate.name.replace(/^refs\/heads\//, "");
       if (moveHeadBeforeMutation) {
         // 照合 (GET) の後、mutation の前に別経路で先端が動いた状況を再現する
@@ -254,7 +254,7 @@ assert.equal(deleteCalls().length, 0);
 assert.equal(graphqlCalls().length, 1);
 const mutationBody = JSON.parse(graphqlCalls()[0].opts.body);
 assert.equal(mutationBody.variables.input.repositoryId, "REPO_NODE_ID");
-assert.deepEqual(mutationBody.variables.input.refs, [
+assert.deepEqual(mutationBody.variables.input.refUpdates, [
   { name: "refs/heads/feature-x", afterOid: "0".repeat(40), beforeOid: SHA_A },
 ]);
 const deletedDeep = await toolDeleteBranch(env, {
