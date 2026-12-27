@@ -43,6 +43,11 @@ const MENTION_BODY = `フッターの目印 ${FOOTER_MARKER} について議論�
 const CRLF_FOOTER_BODY = ("crlf body\n" + FOOTER).replace(/\n/g, "\r\n");
 // フッターの後ろに追記がある本文
 const TRAILING_BODY = "trailing body\n" + FOOTER + "\n追記: 後からのメモ";
+// フッターのブロックが 2 つある本文 (古いブロックの後ろに現在のブロック)
+const FOOTER_TASK2 = "\n---\n\n<!-- github-poster-mcp:footer -->\ntask_id: TASK-2\nImplemented by: Dot\nInvolved AIs: Dot, Muse";
+const TWO_FOOTERS_BODY = "最初の本文" + FOOTER + "\n\n後から追記された文章" + FOOTER_TASK2;
+// フッター全体が引用された本文 (ほかの経路の編集で崩れた形)
+const QUOTED_FOOTER_BODY = ("quoted body" + FOOTER).split("\n").map((l) => (l === "" ? ">" : "> " + l)).join("\n");
 
 const store = {
   issue42: { id: 111, number: 42, title: "old title", body: "hello\n" + FOOTER, html_url: "https://github.com/the9ball/.dotfiles/issues/42", user: { login: "the9ball-dot-agent[bot]" }, state: "open" },
@@ -54,6 +59,8 @@ const store = {
   issue64: { id: 666, number: 64, title: "discusses footer", body: MENTION_BODY, html_url: "https://github.com/the9ball/.dotfiles/issues/64", user: { login: "the9ball-dot-agent[bot]" }, state: "open" },
   issue65: { id: 777, number: 65, title: "crlf body", body: CRLF_FOOTER_BODY, html_url: "https://github.com/the9ball/.dotfiles/issues/65", user: { login: "the9ball-dot-agent[bot]" }, state: "open" },
   issue66: { id: 888, number: 66, title: "trailing body", body: TRAILING_BODY, html_url: "https://github.com/the9ball/.dotfiles/issues/66", user: { login: "the9ball-dot-agent[bot]" }, state: "open" },
+  issue67: { id: 999, number: 67, title: "two footers", body: TWO_FOOTERS_BODY, html_url: "https://github.com/the9ball/.dotfiles/issues/67", user: { login: "the9ball-dot-agent[bot]" }, state: "open" },
+  issue68: { id: 1000, number: 68, title: "quoted footer", body: QUOTED_FOOTER_BODY, html_url: "https://github.com/the9ball/.dotfiles/issues/68", user: { login: "the9ball-dot-agent[bot]" }, state: "open" },
 };
 
 const calls = [];
@@ -83,7 +90,7 @@ globalThis.fetch = async (url, opts = {}) => {
   }
   const issueMatch = url.match(/\/repos\/the9ball\/\.dotfiles\/issues\/(\d+)$/);
   if (issueMatch) {
-    const key = { 42: "issue42", 7: "pr7issue", 55: "issue55", 99: "issue99", 63: "issue63", 64: "issue64", 65: "issue65", 66: "issue66" }[issueMatch[1]];
+    const key = { 42: "issue42", 7: "pr7issue", 55: "issue55", 99: "issue99", 63: "issue63", 64: "issue64", 65: "issue65", 66: "issue66", 67: "issue67", 68: "issue68" }[issueMatch[1]];
     if (!key) throw new Error(`unexpected issue number: ${issueMatch[1]}`);
     if (method === "GET") return jsonResponse(200, { ...store[key] });
     if (method === "PATCH") {
@@ -392,6 +399,20 @@ await assert.rejects(
   () => toolSetPullRequestDraft(env, { repo: "the9ball/.dotfiles", number: 7, draft: false }, props),
   /outcome is unknown/
 );
+// 対象と違う番号の PR が返ったら、状態が合っていても結果不明 (r3 P3-2)
+graphqlOverride = () => jsonResponse(200, { data: { markPullRequestReadyForReview: { pullRequest: { number: 8, isDraft: false, url: store.pr7.html_url } } } });
+await assert.rejects(
+  () => toolSetPullRequestDraft(env, { repo: "the9ball/.dotfiles", number: 7, draft: false }, props),
+  /outcome is unknown/
+);
+// Draft へ戻す方向でも同様
+store.pr7.draft = false;
+graphqlOverride = () => jsonResponse(200, { data: { convertPullRequestToDraft: { pullRequest: { number: 8, isDraft: true, url: store.pr7.html_url } } } });
+await assert.rejects(
+  () => toolSetPullRequestDraft(env, { repo: "the9ball/.dotfiles", number: 7, draft: true }, props),
+  /outcome is unknown/
+);
+store.pr7.draft = true;
 // data キー自体がない errors は実行前の確定した失敗 (muse Worker と同一分類)
 graphqlOverride = () => jsonResponse(200, { errors: [{ message: "validation failed" }] });
 await assert.rejects(
@@ -445,6 +466,51 @@ const footerOnlyKept = await toolUpdateIssueBody(env, {
 }, props);
 assert.equal(footerOnlyKept.number, 63);
 console.log("footer recognition strictness PASS");
+
+// ---- 目印行の字下げ・引用と、最後のブロックの選択 (r3 P3-1 / P3-4、muse と同一規則) ----
+// 目印の行に字下げや引用が付くとブロックとしては認識できないが、
+// fail-closed の判定では前後の空白と引用記号を除いて見るため、
+// 保護が黙って外れず拒否になる。
+assert.throws(
+  () => extractDeclarationFooter("本文\n\n  <!-- github-poster-mcp:footer -->\ntask_id: TASK-1\n壊れた行"),
+  /declaration footer/
+);
+assert.throws(
+  () => extractDeclarationFooter("本文\n\n> <!-- github-poster-mcp:footer -->\ntask_id: TASK-1\n壊れた行"),
+  /declaration footer/
+);
+assert.throws(() => extractDeclarationFooter(QUOTED_FOOTER_BODY), /declaration footer/);
+// 引用の中で目印に触れているだけの行は、行の一部なので対象外
+assert.equal(
+  extractDeclarationFooter("> 目印 <!-- github-poster-mcp:footer --> の説明\nあ\nい\nう\nえ\nお\nか"),
+  null
+);
+// 現在の本文が引用されたフッターを持つ Issue は、正しい照合ハッシュ
+// でも更新を拒否する (PATCH しない)
+calls.length = 0;
+await assert.rejects(
+  () => toolUpdateIssueBody(env, { repo: "the9ball/.dotfiles", number: 68, body: "new body\n" + FOOTER, expected_body_sha256: sha256(store.issue68.body) }, props),
+  /declaration footer/
+);
+assert.equal(patchCalls().length, 0);
+// ブロックが 2 つある本文では、最後に現れるブロックが保護対象。
+// 最初のブロックを選ぶ実装では、次の 2 件はどちらも逆の結果になる。
+assert.equal(
+  extractDeclarationFooter(TWO_FOOTERS_BODY),
+  "---\n\n<!-- github-poster-mcp:footer -->\ntask_id: TASK-2\nImplemented by: Dot\nInvolved AIs: Dot, Muse"
+);
+// 最後のブロックを消して最初のブロックだけ残す更新は拒否
+await assert.rejects(
+  () => toolUpdateIssueBody(env, { repo: "the9ball/.dotfiles", number: 67, body: "最初の本文" + FOOTER, expected_body_sha256: sha256(store.issue67.body) }, props),
+  /declaration footer/
+);
+// 最初のブロックを消して最後のブロックを保持する更新は成立する
+const lastBlockKept = await toolUpdateIssueBody(env, {
+  repo: "the9ball/.dotfiles", number: 67, body: "書き換えた本文" + FOOTER_TASK2,
+  expected_body_sha256: sha256(store.issue67.body),
+}, props);
+assert.equal(lastBlockKept.number, 67);
+console.log("footer marker prefix and last block PASS");
 
 // ---- クローズと Ready / Draft の許可リスト検査、mutation の ID (P3-4) ----
 calls.length = 0;

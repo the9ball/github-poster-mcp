@@ -578,12 +578,27 @@ function requireSha256(value, name) {
 //   ない。本文がフッターだけの場合もブロックとして認識する。
 // - マーカーの行があるのにブロックとして認識できない場合は、
 //   保護が黙って外れるのを防ぐため、null ではなくエラーを投げる
-//   (fail-closed。本文更新は拒否される)。
+//   (fail-closed。本文更新は拒否される)。マーカーの行の判定では
+//   前後の空白と行頭の引用記号 (>) を取り除くため、ほかの経路の
+//   編集でマーカーの行に字下げや引用が付いた場合も fail-closed
+//   の対象になる (ブロック自体の認識は厳密な 6 行一致のまま)。
 // - 本文の途中でマーカーや区切り線に触れているだけ (マーカーが
 //   行の一部として現れる場合) ではフッターとはみなさないため、
 //   フッターの仕様を議論する本文でもブロック以外は変更できる。
 // フッターがない本文では null を返す。戻り値のブロックは改行を
 // LF にそろえた形で、現在の本文と新しい本文の照合に使う。
+// マーカーの行かどうかの判定用に、前後の空白と行頭の引用記号 (>)
+// を取り除く。字下げや引用が付いたマーカーの行は、ブロック認識
+// (厳密な 6 行一致) からも素の行一致からも漏れるため、fail-closed
+// の判定ではこの正規化を通した行がマーカーそのものと一致するか
+// を見る。行の一部としてマーカーに触れているだけの行は、正規化
+// してもマーカーそのものには一致しないため対象外のまま。
+function markerLineText(line) {
+  let s = line.trim();
+  while (s.startsWith(">")) s = s.slice(1).trim();
+  return s;
+}
+
 function extractDeclarationFooter(body) {
   if (typeof body !== "string") return null;
   const lines = body
@@ -603,7 +618,7 @@ function extractDeclarationFooter(body) {
       return lines.slice(i, i + 6).join("\n");
     }
   }
-  if (lines.includes(FOOTER_MARKER)) {
+  if (lines.some((line) => markerLineText(line) === FOOTER_MARKER)) {
     throw new Error("an AI declaration footer marker is present but the footer block could not be recognized; refusing to update");
   }
   return null;
@@ -700,8 +715,11 @@ async function toolSetPullRequestDraft(env, args) {
   );
   const result = data && (draft ? data.convertPullRequestToDraft : data.markPullRequestReadyForReview);
   const updated = result && result.pullRequest;
-  if (!updated || updated.isDraft !== draft) {
-    throw new Error("github pull request state change: the request was sent but the outcome is unknown (the response did not confirm the new draft state); it may already have been applied, so check before retrying");
+  // 応答の事後確認 (本文更新と同様): 応答が要求した対象そのもの
+  // (番号が一致) で、新しい状態が要求どおりであることを確認して
+  // から成功とする。isDraft だけでは対象違いの応答を見分けられない。
+  if (!updated || updated.number !== number || updated.isDraft !== draft) {
+    throw new Error("github pull request state change: the request was sent but the outcome is unknown (the response did not confirm the new draft state for the requested pull request); it may already have been applied, so check before retrying");
   }
   const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "muse", tool: "github_set_pull_request_draft", repo, number, pr_id: pr.id, url: updated.url || pr.html_url, task_id: task_id || null, draft };
   await writeAudit(env, audit, pr.id);
