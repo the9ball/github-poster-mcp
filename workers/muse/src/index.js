@@ -1,10 +1,11 @@
 // github-poster-mcp: 投稿専用 MCP Worker (PoC)
 // エージェントは Bearer トークンで認証し、MCP tools/call 経由で GitHub への
-// コメント投稿だけを依頼する。GitHub App の秘密鍵は Worker の secret にのみ置く。
+// コメント投稿・Issue / PR 作成・bot 名義コミット・ブランチ作成と、対応範囲の
+// 照会 (読み取り専用) を依頼する。GitHub App の秘密鍵は Worker の secret にのみ置く。
 //
-// PoC スコープ: App 1 つ (Muse) / ツール 5 本 (github_post_comment,
+// PoC スコープ: App 1 つ (Muse) / ツール 6 本 (github_post_comment,
 // github_create_issue, github_create_pull_request, github_create_commit,
-// github_create_branch) /
+// github_create_branch, github_get_capabilities) /
 // 対象リポジトリは env.ALLOWED_REPOS (カンマ区切り) の allowlist 制。
 // 作成系ツールは task_id と関与したすべての AI の申告を必須とし、
 // 本文末尾へ固定書式フッターを自動付与する (所有者判断: .dotfiles Issue #511)。
@@ -520,6 +521,19 @@ async function toolCreateBranch(env, args) {
   return { branch, sha, ref: data.ref };
 }
 
+// ---- 対応範囲の照会 (読み取り専用) ----
+// 経路選択の前に、対象リポジトリと操作へこの Worker が対応しているかを
+// 確認するためのツール。GitHub API は呼ばず、監査ログも書かない
+// (副作用なし)。返却値は env の allowlist と TOOLS からその場で導出し、
+// 対応範囲をここへ二重に書かない (正本は Worker 側の設定と実装)。
+function toolGetCapabilities(env) {
+  return {
+    agent: env.AGENT_NAME || "muse",
+    allowed_repos: parseAllowlist(env),
+    tools: TOOLS.map((t) => t.name),
+  };
+}
+
 const DECLARATION_PROPERTIES = {
   task_id: { type: "string", description: "task identifier recorded in the footer and the audit log" },
   implemented_by: { type: "string", description: "the AI that implemented the work" },
@@ -610,6 +624,13 @@ const TOOLS = [{
     },
     required: ["repo", "branch", "from_ref", "task_id"],
   },
+}, {
+  name: "github_get_capabilities",
+  description: "Report what this Worker supports: the agent name, the repositories in the Worker's allowlist, and the names of the tools it exposes. Read-only: takes no arguments, calls no GitHub API, and writes nothing (no audit log). Use it before choosing a route to check that the target repository and operation are supported by this Worker.",
+  inputSchema: {
+    type: "object",
+    properties: {},
+  },
 }];
 
 function jsonRpcResult(id, result) { return { jsonrpc: "2.0", id, result }; }
@@ -636,6 +657,7 @@ async function handleMcp(env, req) {
       else if (name === "github_create_pull_request") out = await toolCreatePullRequest(env, args);
       else if (name === "github_create_commit") out = await toolCreateCommit(env, args);
       else if (name === "github_create_branch") out = await toolCreateBranch(env, args);
+      else if (name === "github_get_capabilities") out = toolGetCapabilities(env);
       else throw new Error(`unknown tool: ${name}`);
       return jsonRpcResult(msg.id, { content: [{ type: "text", text: JSON.stringify(out) }] });
     } catch (e) {

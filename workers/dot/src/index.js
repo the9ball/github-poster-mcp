@@ -1,6 +1,7 @@
 // github-poster-mcp (dot): 投稿専用 MCP Worker
 // ChatGPT (Dot) のカスタム MCP コネクタから OAuth 2.1 で接続し、MCP tools/call
-// 経由で GitHub へのコメント投稿だけを依頼する。認可サーバーはこの Worker 自身が
+// 経由で GitHub へのコメント投稿と、対応範囲の照会 (読み取り専用) を依頼する。
+// 認可サーバーはこの Worker 自身が
 // @cloudflare/workers-oauth-provider で担い、上流の本人確認は GitHub OAuth App で
 // 行う (許可ログインは env.ALLOWED_GITHUB_LOGINS のみ)。GitHub App の秘密鍵は
 // Worker の secret にのみ置く。
@@ -100,8 +101,12 @@ async function getInstallationToken(env) {
 }
 
 // ---- ツール実装 ----
+function parseAllowlist(env) {
+  return (env.ALLOWED_REPOS || "").split(",").map((s) => s.trim()).filter(Boolean);
+}
+
 async function toolPostComment(env, args, props) {
-  const allowed = (env.ALLOWED_REPOS || "").split(",").map((s) => s.trim()).filter(Boolean);
+  const allowed = parseAllowlist(env);
   const { repo, number, body, task_id } = args || {};
   if (!allowed.includes(repo)) throw new Error(`repo not in allowlist: ${repo}`);
   if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
@@ -121,6 +126,19 @@ async function toolPostComment(env, args, props) {
   return { id: data.id, url: data.html_url, user: data.user && data.user.login };
 }
 
+// ---- 対応範囲の照会 (読み取り専用) ----
+// 経路選択の前に、対象リポジトリと操作へこの Worker が対応しているかを
+// 確認するためのツール。GitHub API は呼ばず、監査ログも書かない
+// (副作用なし)。返却値は env の allowlist と TOOLS からその場で導出し、
+// 対応範囲をここへ二重に書かない (正本は Worker 側の設定と実装)。
+function toolGetCapabilities(env) {
+  return {
+    agent: env.AGENT_NAME || "dot",
+    allowed_repos: parseAllowlist(env),
+    tools: TOOLS.map((t) => t.name),
+  };
+}
+
 const TOOLS = [{
   name: "github_post_comment",
   description: "Post a comment to a GitHub issue or pull request as this agent's GitHub App bot. repo must be in the Worker's allowlist.",
@@ -133,6 +151,13 @@ const TOOLS = [{
       task_id: { type: "string", description: "optional task identifier recorded in the audit log" },
     },
     required: ["repo", "number", "body"],
+  },
+}, {
+  name: "github_get_capabilities",
+  description: "Report what this Worker supports: the agent name, the repositories in the Worker's allowlist, and the names of the tools it exposes. Read-only: takes no arguments, calls no GitHub API, and writes nothing (no audit log). Use it before choosing a route to check that the target repository and operation are supported by this Worker.",
+  inputSchema: {
+    type: "object",
+    properties: {},
   },
 }];
 
@@ -154,8 +179,10 @@ async function handleMcp(env, req, props) {
   if (msg.method === "tools/call") {
     const { name, arguments: args } = msg.params || {};
     try {
-      if (name !== "github_post_comment") throw new Error(`unknown tool: ${name}`);
-      const out = await toolPostComment(env, args, props);
+      let out;
+      if (name === "github_post_comment") out = await toolPostComment(env, args, props);
+      else if (name === "github_get_capabilities") out = toolGetCapabilities(env);
+      else throw new Error(`unknown tool: ${name}`);
       return jsonRpcResult(msg.id, { content: [{ type: "text", text: JSON.stringify(out) }] });
     } catch (e) {
       return jsonRpcResult(msg.id, { content: [{ type: "text", text: String(e && e.message || e) }], isError: true });

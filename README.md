@@ -6,14 +6,18 @@
 ## 構成
 
 - GitHub App（PoC は Muse 用 1 つ）の秘密鍵は Cloudflare Worker の secret にのみ置く。
-- エージェントは MCP (Streamable HTTP, POST /mcp) の tools/call で投稿を依頼するだけ。
-  認証はエージェントごとの Bearer トークン (secret AGENT_TOKEN)。
+- エージェントは MCP (Streamable HTTP, POST /mcp) の tools/call で投稿と
+  対応範囲の照会を依頼する。認証は Worker ごとに異なり、Muse 用 Worker は
+  Bearer トークン (secret AGENT_TOKEN)、dot 用 Worker は OAuth 2.1
+  (上流は GitHub OAuth で、許可する GitHub ログインは the9ball のみ)。
 - Worker が JWT (RS256) 署名 → installation token 発行 → GitHub API 投稿を行う。
   GitHub の秘密鍵は PKCS#1 形式で配布されるため、WebCrypto 用に PKCS#8 へ変換する
   ロジックを内蔵 (workers/muse/test/keyconv.test.mjs で検証済み)。
 - ガード: 投稿先リポジトリは ALLOWED_REPOS の allowlist 制。Muse 用 Worker のツールは
-  コメント投稿、Issue / PR 作成、bot 名義コミット、ブランチ作成のみで、マージ・
-  auto-merge・ブランチ削除は含まない。
+  コメント投稿、Issue / PR 作成、bot 名義コミット、ブランチ作成と、読み取り専用の
+  対応範囲照会 (github_get_capabilities) のみで、マージ・auto-merge・ブランチ削除は
+  含まない。照会が返すのは Worker の設定上の対応範囲 (allowlist と公開ツールの一覧)
+  であり、操作の認可や GitHub App のインストール権限を付与・保証するものではない。
   作成系ツールのうち Issue / PR 作成は task_id と関与したすべての AI の申告
   (implemented_by / involved_ais) が必須で、本文末尾に固定書式フッターを自動
   付与する。申告は空白のみの値を拒否し、implemented_by が involved_ais に
