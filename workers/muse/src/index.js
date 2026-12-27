@@ -1632,6 +1632,13 @@ async function toolGetPullRequestChecks(env, args) {
     }
     return { name: r.name, status: r.status, conclusion: typeof r.conclusion === "string" ? r.conclusion : null };
   });
+  // check runs は先頭 100 件までしか取得しない。総数 (total_count) と突き合わせ、
+  // 切り詰めた場合は黙らず check_runs_truncated で示す。総数が確認できない応答は拒否する。
+  const checkRunsTotal = runsData.total_count;
+  if (!Number.isInteger(checkRunsTotal) || checkRunsTotal < 0 || checkRunsTotal < checkRuns.length) {
+    throw new Error("github check runs lookup: the response did not confirm the total number of check runs");
+  }
+  const checkRunsTruncated = checkRunsTotal > checkRuns.length;
   const statusData = await getFromGitHub(env, `/repos/${repo}/commits/${headSha}/status`, "combined status lookup");
   if (!statusData || typeof statusData.sha !== "string" ||
       statusData.sha.toLowerCase() !== headSha.toLowerCase() || !Array.isArray(statusData.statuses)) {
@@ -1648,6 +1655,8 @@ async function toolGetPullRequestChecks(env, args) {
     head_sha: headSha,
     state: typeof statusData.state === "string" ? statusData.state : null,
     check_runs: checkRuns,
+    check_runs_total_count: checkRunsTotal,
+    check_runs_truncated: checkRunsTruncated,
     statuses,
   };
 }
@@ -2047,7 +2056,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_get_pull_request_checks",
-  description: "Summarize the checks for a GitHub pull request's head commit, as this agent's GitHub App bot: the check runs (name, status, conclusion) and the combined commit status with its individual statuses (context, state). Read-only (GET only, no audit log). repo must be in the Worker's allowlist. This is a summary only: workflow run logs are not available through this tool (reading them would require the Actions permission on the GitHub App, which is not granted).",
+  description: "Summarize the checks for a GitHub pull request's head commit, as this agent's GitHub App bot: the check runs (name, status, conclusion) and the combined commit status with its individual statuses (context, state). Read-only (GET only, no audit log). repo must be in the Worker's allowlist. This is a summary only: workflow run logs are not available through this tool (reading them would require the Actions permission on the GitHub App, which is not granted). Reading the summary itself requires the Checks and Commit statuses read permissions on the GitHub App, which are not included in the App's current permissions; until they are granted, calls fail with a permission error. At most 100 check runs are returned: if the head commit has more, the result reports check_runs_total_count and sets check_runs_truncated: true instead of silently omitting the rest.",
   inputSchema: {
     type: "object",
     properties: {
