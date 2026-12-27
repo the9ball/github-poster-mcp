@@ -222,11 +222,17 @@ async function postToGitHub(env, path, payload, what) {
 // 「作成済みの可能性があるため再試行前に確認する」旨を含めて返す。
 // 確定した拒否と結果不明は区別する:
 // - data キー自体がない errors 応答は、実行前に拒否された (検証エラー等)
-//   確定した失敗として扱う。
-// - data の各フィールドがすべて null で errors がある応答は、mutation が
-//   実行時に拒否された確定した失敗 (先端の移動 STALE_DATA、権限不足、
-//   ruleset 違反、存在しないパスの削除など) として扱い、理由 (errors) を
-//   残す。mutation の結果が null である以上、作成は行われていない。
+//   確定した失敗として扱う。GraphQL 仕様上、実行前エラーは data を伴わない。
+// - data の各フィールドがすべて null で errors がある応答は、理由
+//   (errors) をエラー文に残したうえで、原則として結果不明として扱う。
+//   実行時エラー (値解決・型変換など) でも結果フィールドは null になり
+//   得て、null であること自体は副作用が無かった証明にならないためである。
+//   例外は、errors のすべてが STALE_DATA (各エラーの type または
+//   extensions.code で識別) の場合だけとする。STALE_DATA は
+//   createCommitOnBranch の expectedHeadOid 前提条件 (楽観ロック) の
+//   不一致を表し、その場合はコミットを作成する代わりに拒否されるため、
+//   作成されていないことが言える。コードを持たないエラーや他のコードが
+//   1 件でも混ざれば、証明できないものとして結果不明に倒す。
 // - data が null で errors がある場合と、data の欠落した応答は、作成された
 //   かどうかを応答だけでは判断できないため結果不明として扱う。
 // - data と errors が同時にある場合でも、mutation の結果が返っていれば
@@ -259,10 +265,15 @@ async function graphqlToGitHub(env, query, variables, what) {
       throw new Error(`github ${what}: the request was sent but the outcome is unknown (${messages}); it may already have been created, so check before retrying`);
     }
     if (typeof payload === "object" && Object.values(payload).every((v) => v === null)) {
-      // data の各フィールドがすべて null の応答は、mutation が実行時に
-      // 拒否された確定した失敗 (理由は errors にある)。結果が null で
-      // ある以上作成は行われていないので、結果不明とはせず理由を残す。
-      throw new Error(`github ${what} failed: ${messages}`);
+      // data の各フィールドがすべて null で errors がある応答。理由は
+      // 残すが、実行時エラーでは副作用が無かったことを証明できないため
+      // 原則は結果不明とし、STALE_DATA のみで構成される場合だけ前提条件
+      // で拒否された確定した失敗として扱う (上のコメント参照)。
+      const definite = errors.every((e) => e && (e.type === "STALE_DATA" || (e.extensions && e.extensions.code === "STALE_DATA")));
+      if (definite) {
+        throw new Error(`github ${what} failed: ${messages}`);
+      }
+      throw new Error(`github ${what}: the request was sent but the outcome is unknown (${messages}); it may already have been created, so check before retrying`);
     }
     return payload;
   }

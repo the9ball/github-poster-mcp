@@ -219,16 +219,41 @@ globalThis.fetch = async (url, opts = {}) => {
   return defaultFetch(url, opts);
 };
 await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS), /outcome is unknown.*check before retrying/);
-// data の各フィールドがすべて null で errors がある応答は、mutation が
-// 実行時に拒否された確定した失敗。理由 (errors) がエラーに残り、結果不明の
-// 文言は付けない (結果が null である以上、コミットは作られていない)
+// data の各フィールドがすべて null で errors がある応答でも、コードを
+// 持たない一般的な実行時エラー (timed out 等) では副作用が無かったことを
+// 証明できない。理由 (errors) は残したうえで結果不明として扱い、再試行
+// 前確認の文言を維持する
 globalThis.fetch = async (url, opts = {}) => {
   if (url === "https://api.github.com/graphql") return jsonResponse(200, { data: { createCommitOnBranch: null }, errors: [{ message: "timed out" }] });
   return defaultFetch(url, opts);
 };
 await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS),
-  (e) => { assert.ok(e.message.includes("timed out"), "the GraphQL error reason is preserved"); assert.ok(!e.message.includes("check before retrying")); return true; });
-// STALE_DATA の形 (先端が動いていた場合の拒否) でも、理由がエラーに残る
+  (e) => { assert.ok(e.message.includes("timed out"), "the GraphQL error reason is preserved"); assert.ok(e.message.includes("check before retrying"), "a generic execution error keeps the unknown-outcome caution"); return true; });
+// 型付きの実行時エラー (INTERNAL 等) も同様に結果不明として扱う
+globalThis.fetch = async (url, opts = {}) => {
+  if (url === "https://api.github.com/graphql") return jsonResponse(200, { data: { createCommitOnBranch: null }, errors: [{ message: "Internal error", type: "INTERNAL" }] });
+  return defaultFetch(url, opts);
+};
+await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS),
+  (e) => { assert.ok(e.message.includes("Internal error"), "the GraphQL error reason is preserved"); assert.ok(e.message.includes("check before retrying")); return true; });
+// STALE_DATA と他のエラーが混ざる場合は証明できないため結果不明に倒す
+globalThis.fetch = async (url, opts = {}) => {
+  if (url === "https://api.github.com/graphql") {
+    return jsonResponse(200, {
+      data: { createCommitOnBranch: null },
+      errors: [
+        { message: "The current head of the branch is not the expected head", type: "STALE_DATA", extensions: { code: "STALE_DATA" } },
+        { message: "timed out" },
+      ],
+    });
+  }
+  return defaultFetch(url, opts);
+};
+await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS),
+  (e) => { assert.ok(e.message.includes("check before retrying"), "a mixed error set is not provably a definite rejection"); return true; });
+// STALE_DATA のみで構成される応答は、expectedHeadOid 前提条件で拒否
+// された確定した失敗として扱う。理由がエラーに残り、結果不明の文言は
+// 付けない
 globalThis.fetch = async (url, opts = {}) => {
   if (url === "https://api.github.com/graphql") {
     return jsonResponse(200, {
