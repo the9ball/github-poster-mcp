@@ -622,6 +622,17 @@ async function toolUpdateBody(env, args, kind) {
   if (hasTitle) payload.title = title;
   if (hasBody) payload.body = body;
   const data = await patchToGitHub(env, `/repos/${repo}/issues/${number}`, payload, "body update");
+  // PATCH 応答の事後確認: 応答が対象そのものを返し、要求したタイトル・
+  // 本文がそのまま反映されていることを確認してから成功とする (Ready /
+  // Draft 切り替えの応答確認と揃える)。対象違い・値の不一致・欠落・
+  // 非オブジェクトは結果不明として返し、成功の監査ログも書かない。
+  const confirmed = data !== null && typeof data === "object"
+    && data.id === current.id && data.number === number
+    && (!hasTitle || data.title === title)
+    && (!hasBody || data.body === body);
+  if (!confirmed) {
+    throw new Error("github body update: the request was sent but the outcome is unknown (the response did not confirm the requested update); it may already have been applied, so check before retrying");
+  }
   const updatedFields = Object.keys(payload);
   const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "muse", tool: kind === "issue" ? "github_update_issue_body" : "github_update_pull_request_body", repo, number, issue_id: data.id, url: data.html_url, task_id: task_id || null, updated_fields: updatedFields };
   await writeAudit(env, audit, data.id);
@@ -684,6 +695,15 @@ async function toolCloseIssue(env, args) {
     return { id: current.id, number: current.number, url: current.html_url, state: current.state, state_reason: current.state_reason || null, changed: false };
   }
   const data = await patchToGitHub(env, `/repos/${repo}/issues/${number}`, { state: "closed", state_reason: stateReason }, "issue close");
+  // PATCH 応答の事後確認 (本文更新と同様): 応答が対象そのもので、state と
+  // state_reason が要求どおりであることを確認してから成功とする。
+  // 確認できない応答は結果不明として返し、成功の監査ログも書かない。
+  const confirmed = data !== null && typeof data === "object"
+    && data.id === current.id && data.number === number
+    && data.state === "closed" && data.state_reason === stateReason;
+  if (!confirmed) {
+    throw new Error("github issue close: the request was sent but the outcome is unknown (the response did not confirm the closed state); it may already have been applied, so check before retrying");
+  }
   const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "muse", tool: "github_close_issue", repo, number, issue_id: data.id, url: data.html_url, task_id: task_id || null, state_reason: stateReason };
   await writeAudit(env, audit, data.id);
   return { id: data.id, number: data.number, url: data.html_url, user: data.user && data.user.login, state: data.state, state_reason: data.state_reason || stateReason, changed: true };
@@ -868,7 +888,7 @@ async function handleMcp(env, req) {
     return jsonRpcResult(msg.id, {
       protocolVersion: "2025-03-26",
       capabilities: { tools: {} },
-      serverInfo: { name: "github-poster-mcp", version: "0.1.0" },
+      serverInfo: { name: "github-poster-mcp", version: "0.2.1" },
     });
   }
   if (msg.method === "ping") return jsonRpcResult(msg.id, {});

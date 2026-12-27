@@ -36,6 +36,8 @@ const store = {
 };
 
 const calls = [];
+let patchOverride = null;
+let graphqlOverride = null;
 function jsonResponse(status, obj) {
   return { ok: status >= 200 && status < 300, status, json: async () => obj, text: async () => JSON.stringify(obj) };
 }
@@ -46,6 +48,7 @@ globalThis.fetch = async (url, opts = {}) => {
     return jsonResponse(201, { token: "test-token", expires_at: new Date(Date.now() + 3600e3).toISOString() });
   }
   if (url === "https://api.github.com/graphql") {
+    if (graphqlOverride) return graphqlOverride(JSON.parse(opts.body));
     const { query } = JSON.parse(opts.body);
     if (query.includes("markPullRequestReadyForReview")) {
       store.pr7.draft = false;
@@ -63,6 +66,7 @@ globalThis.fetch = async (url, opts = {}) => {
     if (!key) throw new Error(`unexpected issue number: ${issueMatch[1]}`);
     if (method === "GET") return jsonResponse(200, { ...store[key] });
     if (method === "PATCH") {
+      if (patchOverride) return patchOverride(JSON.parse(opts.body));
       Object.assign(store[key], JSON.parse(opts.body));
       return jsonResponse(200, { ...store[key] });
     }
@@ -213,5 +217,108 @@ await assert.rejects(
   /pull request/
 );
 console.log("close issue PASS");
+
+// ---- フッターの後ろへの内容追加は拒否 (フッター改変として扱う) ----
+calls.length = 0;
+await assert.rejects(
+  () => toolUpdateIssueBody(env, { repo: "the9ball/.dotfiles", number: 42, body: store.issue42.body + "\nextra after footer", expected_body_sha256: sha256(store.issue42.body) }),
+  /declaration footer/
+);
+assert.equal(patchCalls().length, 0);
+console.log("update body footer append rejection PASS");
+
+// ---- PATCH 応答の事後確認: 確認できない応答は結果不明で、監査も書かない ----
+const auditPuts = [];
+const envAudit = { ...env, AUDIT: { put: async (k, v) => { auditPuts.push(k); } } };
+const bodyBefore = store.issue42.body;
+// 200 でも空オブジェクトでは対象も値も確認できない
+patchOverride = () => jsonResponse(200, {});
+await assert.rejects(
+  () => toolUpdateIssueBody(envAudit, { repo: "the9ball/.dotfiles", number: 42, body: "v2 body\n" + FOOTER, expected_body_sha256: sha256(bodyBefore) }),
+  /outcome is unknown/
+);
+assert.equal(store.issue42.body, bodyBefore);
+assert.equal(auditPuts.length, 0);
+// 別 ID の応答も確認できたことにはならない
+patchOverride = (payload) => jsonResponse(200, { id: 999, number: 42, title: store.issue42.title, body: payload.body, html_url: store.issue42.html_url, user: store.issue42.user, state: "open" });
+await assert.rejects(
+  () => toolUpdateIssueBody(envAudit, { repo: "the9ball/.dotfiles", number: 42, body: "v2 body\n" + FOOTER, expected_body_sha256: sha256(bodyBefore) }),
+  /outcome is unknown/
+);
+assert.equal(auditPuts.length, 0);
+// 要求と違う本文が返っても成功扱いにしない
+patchOverride = () => jsonResponse(200, { id: 111, number: 42, title: store.issue42.title, body: "different body", html_url: store.issue42.html_url, user: store.issue42.user, state: "open" });
+await assert.rejects(
+  () => toolUpdateIssueBody(envAudit, { repo: "the9ball/.dotfiles", number: 42, body: "v2 body\n" + FOOTER, expected_body_sha256: sha256(bodyBefore) }),
+  /outcome is unknown/
+);
+assert.equal(auditPuts.length, 0);
+// PATCH の 5xx と送信後の例外も結果不明側に倒す
+patchOverride = () => jsonResponse(500, { message: "boom" });
+await assert.rejects(
+  () => toolUpdateIssueBody(env, { repo: "the9ball/.dotfiles", number: 42, body: "v2 body\n" + FOOTER, expected_body_sha256: sha256(bodyBefore) }),
+  /failed: 500.*check before retrying/
+);
+patchOverride = () => { throw new Error("network down"); };
+await assert.rejects(
+  () => toolUpdateIssueBody(env, { repo: "the9ball/.dotfiles", number: 42, body: "v2 body\n" + FOOTER, expected_body_sha256: sha256(bodyBefore) }),
+  /outcome is unknown/
+);
+patchOverride = null;
+console.log("update body response verification PASS");
+
+// ---- クローズの事後確認と、成功時・冪等時の監査ログ ----
+store.issue55.state = "open";
+patchOverride = () => jsonResponse(200, {});
+await assert.rejects(
+  () => toolCloseIssue(envAudit, { repo: "the9ball/.dotfiles", number: 55 }),
+  /outcome is unknown/
+);
+assert.equal(store.issue55.state, "open");
+assert.equal(auditPuts.length, 0);
+patchOverride = () => jsonResponse(200, { id: 333, number: 55, title: "to close", body: "b", html_url: store.issue55.html_url, user: store.issue55.user, state: "open", state_reason: null });
+await assert.rejects(
+  () => toolCloseIssue(envAudit, { repo: "the9ball/.dotfiles", number: 55 }),
+  /outcome is unknown/
+);
+assert.equal(auditPuts.length, 0);
+patchOverride = null;
+// 成功時は監査を 1 件だけ書く
+const closedWithAudit = await toolCloseIssue(envAudit, { repo: "the9ball/.dotfiles", number: 55 });
+assert.equal(closedWithAudit.changed, true);
+assert.equal(auditPuts.length, 1);
+// 冪等 (既に閉じている) では監査を書かない
+auditPuts.length = 0;
+const closedIdem = await toolCloseIssue(envAudit, { repo: "the9ball/.dotfiles", number: 99 });
+assert.equal(closedIdem.changed, false);
+assert.equal(auditPuts.length, 0);
+console.log("close issue response verification PASS");
+
+// ---- Ready / Draft: 結果不明系の分岐と冪等時の監査なし ----
+// store.pr7 は draft: true。mutation が逆の状態を返したら結果不明
+graphqlOverride = () => jsonResponse(200, { data: { markPullRequestReadyForReview: { pullRequest: { number: 7, isDraft: true, url: store.pr7.html_url } } } });
+await assert.rejects(
+  () => toolSetPullRequestDraft(env, { repo: "the9ball/.dotfiles", number: 7, draft: false }),
+  /outcome is unknown/
+);
+graphqlOverride = () => jsonResponse(200, { data: null, errors: [{ message: "boom" }] });
+await assert.rejects(
+  () => toolSetPullRequestDraft(env, { repo: "the9ball/.dotfiles", number: 7, draft: false }),
+  /outcome is unknown/
+);
+graphqlOverride = () => jsonResponse(200, {});
+await assert.rejects(
+  () => toolSetPullRequestDraft(env, { repo: "the9ball/.dotfiles", number: 7, draft: false }),
+  /outcome is unknown/
+);
+graphqlOverride = null;
+// 冪等 (既に Draft) では GraphQL も監査も呼ばない
+auditPuts.length = 0;
+calls.length = 0;
+const draftIdem = await toolSetPullRequestDraft(envAudit, { repo: "the9ball/.dotfiles", number: 7, draft: true });
+assert.equal(draftIdem.changed, false);
+assert.equal(graphqlCalls().length, 0);
+assert.equal(auditPuts.length, 0);
+console.log("set pull request draft unknown outcomes PASS");
 
 console.log("write-tools test PASS (all)");

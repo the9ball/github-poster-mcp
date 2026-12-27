@@ -51,12 +51,17 @@
   (expected_title_sha256) を渡し、一致しなければ更新しない。現在の本文に作成時の
   全 AI 申告フッターがある場合、新しい本文にも同一のフッターがそのまま残って
   いなければ拒否する。対象種別 (Issue 用 / PR 用) を取り違えた呼び出しも拒否する。
+  更新は PATCH の応答が対象そのものを返し、要求したタイトル・本文と一致する
+  ことを確認してから成功とし、確認できない応答は結果不明として扱う (成功の
+  監査ログも書かない)。なお照合 (GET) と PATCH の間に他経路の更新が入る競合は、
+  REST に条件付き書き込みがないため防げない残存リスクとして受け入れる。
 - Ready / Draft 切り替え (github_set_pull_request_draft): draft: false で Ready 化、
   draft: true で Draft へ戻す (GraphQL の markPullRequestReadyForReview /
   convertPullRequestToDraft)。既に目的の状態なら何もせず changed: false を返す。
 - Issue クローズ (github_close_issue): state_reason は completed (既定) か
   not_planned。既に閉じている Issue では何もせず changed: false を返す。
-  PR はこのツールでは閉じない。
+  PR はこのツールでは閉じない。クローズも PATCH の応答が対象そのもので、
+  state と state_reason が要求どおりであることを確認してから成功とする。
 - 監査ログ: 依頼元・repo・番号・コメント ID・task_id・時刻のメタデータのみ (本文なし)。
   AUDIT KV binding があれば永続化、なければ console ログ。
 

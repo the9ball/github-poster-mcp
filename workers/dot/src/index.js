@@ -176,8 +176,17 @@ async function githubRequest(env, method, path, payload, what) {
   return data;
 }
 
-// GraphQL 呼び出し (Ready / Draft 切り替え用)。data が返らない応答や
-// mutation 結果が確認できない応答は結果不明として扱う。
+// GraphQL 呼び出し (Ready / Draft 切り替え用)。確定した拒否と結果不明の
+// 区別は muse Worker と同一の分類に揃える:
+// - data キー自体がない errors 応答は、実行前に拒否された (検証エラー等)
+//   確定した失敗として扱う。GraphQL 仕様上、実行前エラーは data を伴わない。
+// - data が null で errors がある場合と、data の各フィールドがすべて
+//   null で errors がある応答は、副作用が無かったことを証明できないため
+//   原則として結果不明として扱う。例外は errors のすべてが STALE_DATA
+//   (前提条件の不一致) の場合だけで、そのときは拒否された確定した失敗
+//   として扱う。
+// - data と errors が同時にある場合でも、mutation の結果が返っていれば
+//   成立しており、呼び出し側の検証に委ねる。
 async function graphqlToGitHub(env, query, variables, what) {
   const token = await getInstallationToken(env);
   let res, data;
@@ -197,9 +206,25 @@ async function graphqlToGitHub(env, query, variables, what) {
   }
   const errors = data && Array.isArray(data.errors) && data.errors.length > 0 ? data.errors : null;
   const payload = data && typeof data === "object" && "data" in data ? data.data : undefined;
-  if (errors && (payload === undefined || payload === null || (typeof payload === "object" && Object.values(payload).every((v) => v === null)))) {
+  if (errors) {
     const messages = errors.map((e) => e.message).join("; ").slice(0, 300);
-    throw new Error(`github ${what}: the request was sent but the outcome is unknown (${messages}); it may already have been applied, so check before retrying`);
+    if (payload === undefined) {
+      throw new Error(`github ${what} failed: ${messages}`);
+    }
+    if (payload === null) {
+      throw new Error(`github ${what}: the request was sent but the outcome is unknown (${messages}); it may already have been applied, so check before retrying`);
+    }
+    if (typeof payload === "object" && Object.values(payload).every((v) => v === null)) {
+      // data の各フィールドがすべて null で errors がある応答。STALE_DATA
+      // のみで構成される場合だけ前提条件で拒否された確定した失敗とし、
+      // それ以外は結果不明に倒す (上のコメント参照)。
+      const definite = errors.every((e) => e && (e.type === "STALE_DATA" || (e.extensions && e.extensions.code === "STALE_DATA")));
+      if (definite) {
+        throw new Error(`github ${what} failed: ${messages}`);
+      }
+      throw new Error(`github ${what}: the request was sent but the outcome is unknown (${messages}); it may already have been applied, so check before retrying`);
+    }
+    return payload;
   }
   if (payload === undefined || payload === null) {
     throw new Error(`github ${what}: the request was sent but the outcome is unknown (the response had no data); it may already have been applied, so check before retrying`);
@@ -274,6 +299,17 @@ async function toolUpdateBody(env, args, props, kind) {
   if (hasTitle) payload.title = title;
   if (hasBody) payload.body = body;
   const data = await githubRequest(env, "PATCH", `/repos/${repo}/issues/${number}`, payload, "body update");
+  // PATCH 応答の事後確認 (muse Worker と同様): 応答が対象そのものを返し、
+  // 要求したタイトル・本文がそのまま反映されていることを確認してから
+  // 成功とする。対象違い・値の不一致・欠落・非オブジェクトは結果不明
+  // として返し、成功の監査ログも書かない。
+  const confirmed = data !== null && typeof data === "object"
+    && data.id === current.id && data.number === number
+    && (!hasTitle || data.title === title)
+    && (!hasBody || data.body === body);
+  if (!confirmed) {
+    throw new Error("github body update: the request was sent but the outcome is unknown (the response did not confirm the requested update); it may already have been applied, so check before retrying");
+  }
   const updatedFields = Object.keys(payload);
   const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "dot", tool: kind === "issue" ? "github_update_issue_body" : "github_update_pull_request_body", repo, number, issue_id: data.id, url: data.html_url, task_id: task_id || null, updated_fields: updatedFields };
   await writeAudit(env, audit, props, data.id);
@@ -334,6 +370,15 @@ async function toolCloseIssue(env, args, props) {
     return { id: current.id, number: current.number, url: current.html_url, state: current.state, state_reason: current.state_reason || null, changed: false };
   }
   const data = await githubRequest(env, "PATCH", `/repos/${repo}/issues/${number}`, { state: "closed", state_reason: stateReason }, "issue close");
+  // PATCH 応答の事後確認 (本文更新と同様): 応答が対象そのもので、state と
+  // state_reason が要求どおりであることを確認してから成功とする。
+  // 確認できない応答は結果不明として返し、成功の監査ログも書かない。
+  const confirmed = data !== null && typeof data === "object"
+    && data.id === current.id && data.number === number
+    && data.state === "closed" && data.state_reason === stateReason;
+  if (!confirmed) {
+    throw new Error("github issue close: the request was sent but the outcome is unknown (the response did not confirm the closed state); it may already have been applied, so check before retrying");
+  }
   const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "dot", tool: "github_close_issue", repo, number, issue_id: data.id, url: data.html_url, task_id: task_id || null, state_reason: stateReason };
   await writeAudit(env, audit, props, data.id);
   return { id: data.id, number: data.number, url: data.html_url, user: data.user && data.user.login, state: data.state, state_reason: data.state_reason || stateReason, changed: true };
@@ -441,7 +486,7 @@ async function handleMcp(env, req, props) {
     return jsonRpcResult(msg.id, {
       protocolVersion: "2025-03-26",
       capabilities: { tools: {} },
-      serverInfo: { name: "github-poster-mcp", version: "0.2.0" },
+      serverInfo: { name: "github-poster-mcp", version: "0.2.1" },
     });
   }
   if (msg.method === "ping") return jsonRpcResult(msg.id, {});
