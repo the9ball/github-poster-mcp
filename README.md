@@ -15,11 +15,12 @@
   ロジックを内蔵 (workers/muse/test/keyconv.test.mjs で検証済み)。
 - ガード: 投稿先リポジトリは ALLOWED_REPOS の allowlist 制。Muse 用 Worker のツールは
   コメント投稿、Issue / PR 作成、bot 名義コミット、ブランチ作成、本文更新
-  (Issue / PR)、Ready / Draft 切り替え、Issue クローズと、読み取り専用の
-  対応範囲照会 (github_get_capabilities) のみで、マージ・auto-merge・ブランチ削除は
-  含まない。dot 用 Worker のツールはコメント投稿、本文更新 (Issue / PR)、
-  Ready / Draft 切り替え、Issue クローズと対応範囲照会で、作成系ツールは
-  含まない。照会が返すのは Worker の設定上の対応範囲 (allowlist と公開ツールの一覧)
+  (Issue / PR)、Ready / Draft 切り替え、Issue クローズ、コメント編集
+  (自 App の bot の投稿のみ)、PR クローズ、ブランチ削除 (先端 OID 照合つき) と、
+  読み取り専用の対応範囲照会 (github_get_capabilities) のみで、マージ・
+  auto-merge は含まない。dot 用 Worker のツールはコメント投稿、本文更新
+  (Issue / PR)、Ready / Draft 切り替え、Issue クローズ、コメント編集、PR クローズ、
+  ブランチ削除と対応範囲照会で、作成系ツールは含まない。照会が返すのは Worker の設定上の対応範囲 (allowlist と公開ツールの一覧)
   であり、操作の認可や GitHub App のインストール権限を付与・保証するものではない。
   作成系ツールのうち Issue / PR 作成は task_id と関与したすべての AI の申告
   (implemented_by / involved_ais) が必須で、本文末尾に固定書式フッターを自動
@@ -43,7 +44,8 @@
   比較は後述のクライアントが git の tree 同士で行う)。コミットの追加しか
   できないので、履歴の整理は追加コミット + マージ時の squash で行う。
   ブランチ作成 (github_create_branch) は、既存ブランチにしか書けない
-  createCommitOnBranch の前提として用意したもので、作成のみ (削除は含まない)。
+  createCommitOnBranch の前提として用意したものである。削除は後述の
+  github_delete_branch (先端 OID 照合つき) で別途行う。
 - 本文更新 (github_update_issue_body / github_update_pull_request_body): タイトルと
   本文のどちらか、または両方を更新する。ほかの更新や申告が失われる事故を防ぐため、
   更新前の内容との照合を必須にする。本文を変える場合は現在の本文の SHA-256
@@ -68,6 +70,32 @@
   not_planned。既に閉じている Issue では何もせず changed: false を返す。
   PR はこのツールでは閉じない。クローズも PATCH の応答が対象そのもので、
   state と state_reason が要求どおりであることを確認してから成功とする。
+- コメント編集 (github_update_comment): Issue / PR の通常コメント (issue
+  comment) の本文を編集する。レビューコメントやレビュー本文は対象外。
+  他者の発言を書き換える事故を防ぐため、自 App の bot が投稿したコメント
+  だけを編集でき、投稿者が自 App の bot でない場合は拒否する。本文更新と
+  同水準の安全策として、現在の本文の SHA-256 (expected_body_sha256) の
+  照合を必須とし、一致しなければ更新しない。更新は PATCH の応答が対象
+  そのものを返し、要求した本文と一致することを確認してから成功とする。
+- PR クローズ (github_close_pull_request): PR をマージせずに閉じる。
+  既に閉じている PR では何もせず changed: false を返す (冪等)。クローズは
+  PATCH の応答が対象そのもので、state が closed であることを確認してから
+  成功とする。マージ・auto-merge は行わない。
+- ブランチ削除 (github_delete_branch): 削除前にブランチの現在の先端 OID と
+  引数 expected_oid の一致を確認し、一致しなければ削除しない (先端が動いた
+  ブランチの誤削除防止)。削除自体も GraphQL updateRefs で先端 OID を
+  beforeOid に固定した条件付き更新として実行するため、照合の後に先端が
+  動いていた場合は、動いた先端を消すのではなく拒否される。
+  リポジトリのデフォルトブランチは拒否する。open な PR が head か base
+  として使っているブランチも拒否する (head ブランチを消すとその PR は
+  閉じ、base ブランチを消すとその PR に影響するため、削除前に open な
+  PR の使用状況を確認する)。この使用状況の確認は、そのリポジトリ宛ての
+  PR だけを対象とする。fork の関係にある別のリポジトリ宛てに、この
+  リポジトリのブランチを head として出された PR は検出できないため、
+  fork 関係のあるリポジトリを許可リストへ加える場合は、先にこの確認の
+  対象を広げる必要がある。削除後は ref が消えている
+  ことを再確認してから成功とし、再確認で ref の状態が判定できない場合
+  (不正な応答・通信失敗) は結果不明として扱う。
 - 監査ログ: 依頼元・repo・番号・コメント ID・task_id・時刻のメタデータのみ (本文なし)。
   AUDIT KV binding があれば永続化、なければ console ログ。
 

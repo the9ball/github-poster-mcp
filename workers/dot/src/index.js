@@ -1,7 +1,8 @@
 // github-poster-mcp (dot): 投稿専用 MCP Worker
 // ChatGPT (Dot) のカスタム MCP コネクタから OAuth 2.1 で接続し、MCP tools/call
 // 経由で GitHub へのコメント投稿・本文更新・Ready / Draft 切り替え・
-// Issue クローズと、対応範囲の照会 (読み取り専用) を依頼する。
+// Issue クローズ・コメント編集・PR クローズ・ブランチ削除と、対応範囲の
+// 照会 (読み取り専用) を依頼する。
 // 認可サーバーはこの Worker 自身が
 // @cloudflare/workers-oauth-provider で担い、上流の本人確認は GitHub OAuth App で
 // 行う (許可ログインは env.ALLOWED_GITHUB_LOGINS のみ)。GitHub App の秘密鍵は
@@ -174,6 +175,55 @@ async function githubRequest(env, method, path, payload, what) {
     throw new Error(`github ${what} failed: ${res.status} ${JSON.stringify(data).slice(0, 300)}${hint}`);
   }
   return data;
+}
+
+// ---- App bot のログイン名 (コメント編集の投稿者確認に使う) ----
+// GET /app は App JWT で取得する (muse Worker の getBotIdentity と同じ経路)。
+const BOT_LOGIN_CACHE = { login: null };
+async function getBotLogin(env) {
+  if (BOT_LOGIN_CACHE.login) return BOT_LOGIN_CACHE.login;
+  const jwt = await signJwt(env);
+  const res = await fetch("https://api.github.com/app", {
+    headers: { Authorization: `Bearer ${jwt}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp" },
+  });
+  if (!res.ok) throw new Error(`app lookup failed: ${res.status}`);
+  const app = await res.json();
+  if (!app || typeof app.slug !== "string" || app.slug.length === 0) throw new Error("could not determine the app slug");
+  BOT_LOGIN_CACHE.login = `${app.slug}[bot]`;
+  return BOT_LOGIN_CACHE.login;
+}
+
+// ブランチの現在の先端 SHA を返す。ブランチがなければ null
+// (muse Worker の getRefShaOrNull と同一)。
+// 「不在」と言えるのは、対象 ref そのものへの 404 のときだけとする。
+// 200 の応答は、対象 ref と正しい形式のコミット OID を含むことを厳格に
+// 確認する。形式が不正な 200 ({} 等) や通信失敗は、ref の状態が分からない
+// ため結果不明として投げる (不在と取り違えて、削除の成功などを誤って
+// 確定させないため)。
+async function getRefShaOrNull(env, repo, branch) {
+  const token = await getInstallationToken(env);
+  // ブランチ名は URL のパスに埋めるため、セグメントごとにエンコードする。
+  const encodedBranch = branch.split("/").map(encodeURIComponent).join("/");
+  let res;
+  try {
+    res = await fetch(`https://api.github.com/repos/${repo}/git/ref/heads/${encodedBranch}`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp" },
+    });
+  } catch (e) {
+    throw new Error(`github ref lookup: the request failed (${e.message}); the ref state is unknown, so check before retrying`);
+  }
+  if (res.status === 404) return null;
+  let data;
+  try {
+    data = await res.json();
+  } catch (e) {
+    throw new Error("github ref lookup: the response could not be read; the ref state is unknown, so check before retrying");
+  }
+  if (!res.ok) throw new Error(`github ref lookup failed: ${res.status} ${JSON.stringify(data).slice(0, 300)}`);
+  if (!data || data.ref !== `refs/heads/${branch}` || !data.object || typeof data.object.sha !== "string" || !/^[0-9a-fA-F]{40}$/.test(data.object.sha)) {
+    throw new Error("github ref lookup: the response did not confirm the requested ref and a valid commit oid; the ref state is unknown, so check before retrying");
+  }
+  return data.object.sha;
 }
 
 // GraphQL 呼び出し (Ready / Draft 切り替え用)。確定した拒否と結果不明の
@@ -426,6 +476,145 @@ async function toolCloseIssue(env, args, props) {
   return { id: data.id, number: data.number, url: data.html_url, user: data.user && data.user.login, state: data.state, state_reason: data.state_reason || stateReason, changed: true };
 }
 
+// ---- コメント編集・PR クローズ・ブランチ削除 ----
+// muse Worker と同じ設計: コメント編集は自 App の bot が投稿した
+// Issue / PR の通常コメント (issue comment) に限り (レビューコメントや
+// レビュー本文は対象外)、現在の本文の SHA-256 照合を必須とし、PATCH
+// 応答の事後確認も行う。
+async function toolUpdateComment(env, args, props) {
+  const { repo, comment_id, body, task_id } = args || {};
+  requireAllowedRepo(env, repo);
+  if (!Number.isInteger(comment_id) || comment_id <= 0) throw new Error("comment_id must be a positive integer");
+  if (typeof body !== "string" || body.length === 0 || body.length > 60000) throw new Error("body must be 1..60000 chars");
+  requireSha256(args.expected_body_sha256, "expected_body_sha256");
+  const current = await githubRequest(env, "GET", `/repos/${repo}/issues/comments/${comment_id}`, undefined, "comment lookup");
+  const botLogin = await getBotLogin(env);
+  if (!current || !current.user || current.user.login !== botLogin) {
+    throw new Error("only comments posted by this agent's own GitHub App bot can be edited");
+  }
+  const currentBody = typeof current.body === "string" ? current.body : "";
+  if ((await sha256Hex(currentBody)) !== args.expected_body_sha256) {
+    throw new Error("body hash mismatch: the current comment body does not match expected_body_sha256; re-read the current comment and retry");
+  }
+  const data = await githubRequest(env, "PATCH", `/repos/${repo}/issues/comments/${comment_id}`, { body }, "comment update");
+  // PATCH 応答の事後確認 (本文更新と同様): 応答が対象そのものを返し、
+  // 要求した本文がそのまま反映されていることを確認してから成功とする。
+  // 確認できない応答は結果不明として返し、成功の監査ログも書かない。
+  const confirmed = data !== null && typeof data === "object"
+    && data.id === comment_id && data.body === body;
+  if (!confirmed) {
+    throw new Error("github comment update: the request was sent but the outcome is unknown (the response did not confirm the requested update); it may already have been applied, so check before retrying");
+  }
+  const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "dot", tool: "github_update_comment", repo, comment_id, url: data.html_url, task_id: task_id || null };
+  await writeAudit(env, audit, props, data.id);
+  return { id: data.id, url: data.html_url, user: data.user && data.user.login, body_sha256: await sha256Hex(body) };
+}
+
+// PR クローズはマージせずに閉じるだけであり、マージは行わない。
+// 既に閉じている PR では何もせず changed: false を返す (冪等)。
+async function toolClosePullRequest(env, args, props) {
+  const { repo, number, task_id } = args || {};
+  requireAllowedRepo(env, repo);
+  requireNumber(number);
+  const current = await githubRequest(env, "GET", `/repos/${repo}/pulls/${number}`, undefined, "pull request lookup");
+  if (current && current.state === "closed") {
+    // 既に閉じているなら何もしない (冪等)。監査ログも書かない。
+    return { id: current.id, number: current.number, url: current.html_url, state: current.state, merged: !!current.merged_at, changed: false };
+  }
+  const data = await githubRequest(env, "PATCH", `/repos/${repo}/pulls/${number}`, { state: "closed" }, "pull request close");
+  // PATCH 応答の事後確認 (本文更新と同様): 応答が対象そのもので、state が
+  // closed であることを確認してから成功とする。確認できない応答は
+  // 結果不明として返し、成功の監査ログも書かない。
+  const confirmed = data !== null && typeof data === "object"
+    && data.id === current.id && data.number === number
+    && data.state === "closed";
+  if (!confirmed) {
+    throw new Error("github pull request close: the request was sent but the outcome is unknown (the response did not confirm the closed state); it may already have been applied, so check before retrying");
+  }
+  const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "dot", tool: "github_close_pull_request", repo, number, pr_id: data.id, url: data.html_url, task_id: task_id || null };
+  await writeAudit(env, audit, props, data.id);
+  return { id: data.id, number: data.number, url: data.html_url, user: data.user && data.user.login, state: data.state, merged: !!data.merged_at, changed: true };
+}
+
+// ブランチ削除は、先端が動いたブランチを誤って消す事故を防ぐため、
+// 現在の先端 OID と expected_oid の一致を必須にする。削除そのものも、
+// REST の無条件 DELETE ではなく、GraphQL updateRefs で beforeOid に
+// 現在の先端を固定し、afterOid にゼロ OID を指定する条件付き更新として
+// 実行する。照合の後に先端が動いていた場合、別の先端を消すのではなく
+// 前提条件の不一致 (STALE_DATA) で拒否される。デフォルトブランチは
+// 削除しない。open な PR が head / base として使っているブランチも
+// 削除しない (head ブランチを消すとその PR は閉じ、base ブランチを
+// 消すとその PR に影響する事故は、先端 OID の照合では防げないため、
+// 削除前に open な PR の使用状況を確認する)。削除後は ref が消えて
+// いることを厳格な照合で再確認してから成功とする。再確認で ref の
+// 状態が判定できない場合 (不正な応答・通信失敗) は結果不明として
+// 扱い、成功の監査ログも書かない (muse Worker と同じ規則)。
+const DELETE_BRANCH_MUTATION =
+  "mutation($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }";
+const ZERO_OID = "0".repeat(40);
+
+async function toolDeleteBranch(env, args, props) {
+  const { repo, branch, task_id } = args || {};
+  requireAllowedRepo(env, repo);
+  if (typeof branch !== "string" || branch.length === 0 || branch.length > 255 || /\s/.test(branch) || branch.startsWith("refs/") ||
+      branch.split("/").some((seg) => seg === "" || seg === "." || seg === "..")) {
+    throw new Error("branch must be an unqualified branch name without whitespace (1..255 chars)");
+  }
+  if (typeof (args || {}).expected_oid !== "string" || !/^[0-9a-fA-F]{40}$/.test(args.expected_oid)) {
+    throw new Error("expected_oid must be a 40-char hex commit OID");
+  }
+  const repoData = await githubRequest(env, "GET", `/repos/${repo}`, undefined, "repo lookup");
+  if (typeof repoData.default_branch !== "string" || repoData.default_branch.length === 0) throw new Error("could not determine the default branch");
+  if (branch === repoData.default_branch) throw new Error("the default branch cannot be deleted");
+  if (typeof repoData.node_id !== "string" || repoData.node_id.length === 0) throw new Error("could not determine the repository id");
+  const current = await getRefShaOrNull(env, repo, branch);
+  if (!current) throw new Error(`branch not found: ${branch}`);
+  if (current.toLowerCase() !== args.expected_oid.toLowerCase()) {
+    throw new Error("branch head mismatch: the branch's current head does not match expected_oid; re-read the current head and retry");
+  }
+  // open な PR が head / base として使っているブランチは削除しない。
+  // head の照会は同一リポジトリ内の head (所有者:ブランチ名) に限る
+  // (フォーク側の同名ブランチはこのリポジトリのブランチではない)。
+  // base の照会は、このリポジトリのブランチを対象にする PR をすべて拾う。
+  const owner = repo.split("/")[0];
+  const headUse = await githubRequest(env, "GET", `/repos/${repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${branch}`)}&per_page=100`, undefined, "pull request usage lookup");
+  const baseUse = await githubRequest(env, "GET", `/repos/${repo}/pulls?state=open&base=${encodeURIComponent(branch)}&per_page=100`, undefined, "pull request usage lookup");
+  if (!Array.isArray(headUse) || !Array.isArray(baseUse)) {
+    throw new Error("github branch deletion: could not confirm whether open pull requests use this branch; check before retrying");
+  }
+  const usedBy = [];
+  for (const [prs, role] of [[headUse, "head"], [baseUse, "base"]]) {
+    for (const pr of prs) {
+      usedBy.push(pr && typeof pr.number === "number" ? `#${pr.number} (${role})` : `an open pull request (${role})`);
+    }
+  }
+  if (usedBy.length > 0) {
+    throw new Error(`branch is used by open pull request(s) (${usedBy.join(", ")}); close or retarget those pull requests before deleting the branch`);
+  }
+  const variables = {
+    input: {
+      repositoryId: repoData.node_id,
+      refUpdates: [{ name: `refs/heads/${branch}`, afterOid: ZERO_OID, beforeOid: current }],
+    },
+  };
+  const data = await graphqlToGitHub(env, DELETE_BRANCH_MUTATION, variables, "branch deletion");
+  if (!data || typeof data.updateRefs !== "object" || data.updateRefs === null) {
+    throw new Error("github branch deletion: the request was sent but the outcome is unknown (the response did not confirm the update); it may already have been applied, so check before retrying");
+  }
+  let remaining;
+  try {
+    remaining = await getRefShaOrNull(env, repo, branch);
+  } catch (e) {
+    throw new Error(`github branch deletion: the request was sent but the outcome is unknown (the post-delete check failed: ${e.message}); it may already have been applied, so check before retrying`);
+  }
+  if (remaining) {
+    throw new Error("github branch deletion: the request was sent but the branch still exists; check before retrying");
+  }
+  const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "dot", tool: "github_delete_branch", repo, branch, deleted_oid: current, task_id: task_id || null };
+  await writeAudit(env, audit, props, current);
+  return { repo, branch, deleted_oid: current, deleted: true };
+}
+
 // ---- 対応範囲の照会 (読み取り専用) ----
 // 経路選択の前に、対象リポジトリと操作へこの Worker が対応しているかを
 // 確認するためのツール。GitHub API は呼ばず、監査ログも書かない
@@ -511,6 +700,45 @@ const TOOLS = [{
     required: ["repo", "number"],
   },
 }, {
+  name: "github_update_comment",
+  description: "Edit the body of a GitHub issue or pull request comment (issue comments only; review comments and review bodies are not supported) as this agent's GitHub App bot. Only comments posted by this agent's own bot can be edited; comments posted by anyone else are refused. repo must be in the Worker's allowlist. expected_body_sha256 (the lowercase SHA-256 hex of the current comment body) is required, and the update is refused when it does not match.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      comment_id: { type: "integer", description: "issue comment ID" },
+      body: { type: "string", description: "new comment body (markdown)" },
+      expected_body_sha256: { type: "string", description: "lowercase SHA-256 hex of the current comment body (the SHA-256 of an empty body if the body is empty)" },
+      task_id: { type: "string", description: "optional task identifier recorded in the audit log" },
+    },
+    required: ["repo", "comment_id", "body", "expected_body_sha256"],
+  },
+}, {
+  name: "github_close_pull_request",
+  description: "Close a GitHub pull request without merging it, as this agent's GitHub App bot. repo must be in the Worker's allowlist. If the pull request is already closed, nothing is changed and the result reports changed: false. This tool never merges or enables auto-merge.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      number: { type: "integer", description: "pull request number" },
+      task_id: { type: "string", description: "optional task identifier recorded in the audit log" },
+    },
+    required: ["repo", "number"],
+  },
+}, {
+  name: "github_delete_branch",
+  description: "Delete a branch as this agent's GitHub App bot. repo must be in the Worker's allowlist. expected_oid (the branch's current head commit OID, 40 hex chars) is required. The deletion runs as a conditional update pinned to expected_oid, so if the branch's head has moved it is refused rather than deleting the moved head. The repository's default branch cannot be deleted. A branch that an open pull request uses as its head or base also cannot be deleted: deleting a head branch closes that pull request, and deleting a base branch affects the pull requests targeting it, so the tool checks for open pull requests using the branch and refuses when any exist. That check only lists pull requests in that repository: a pull request opened against a different repository that uses this branch as its head (possible in a fork network) is not detected, so a repository with fork relationships must not be added to the allowlist until the check covers that case. After deleting, the tool re-reads the ref and succeeds only when it is verifiably gone.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      branch: { type: "string", description: "branch to delete (unqualified name)" },
+      expected_oid: { type: "string", description: "the branch's current head commit OID (40 hex chars)" },
+      task_id: { type: "string", description: "optional task identifier recorded in the audit log" },
+    },
+    required: ["repo", "branch", "expected_oid"],
+  },
+}, {
   name: "github_get_capabilities",
   description: "Report what this Worker supports: the agent name, the repositories in the Worker's allowlist, and the names of the tools it exposes. Read-only: takes no arguments, calls no GitHub API, and writes nothing (no audit log). Use it before choosing a route to check that the target repository and operation are supported by this Worker.",
   inputSchema: {
@@ -528,7 +756,7 @@ async function handleMcp(env, req, props) {
     return jsonRpcResult(msg.id, {
       protocolVersion: "2025-03-26",
       capabilities: { tools: {} },
-      serverInfo: { name: "github-poster-mcp", version: "0.2.1" },
+      serverInfo: { name: "github-poster-mcp", version: "0.2.2" },
     });
   }
   if (msg.method === "ping") return jsonRpcResult(msg.id, {});
@@ -543,6 +771,9 @@ async function handleMcp(env, req, props) {
       else if (name === "github_update_pull_request_body") out = await toolUpdatePullRequestBody(env, args, props);
       else if (name === "github_set_pull_request_draft") out = await toolSetPullRequestDraft(env, args, props);
       else if (name === "github_close_issue") out = await toolCloseIssue(env, args, props);
+      else if (name === "github_update_comment") out = await toolUpdateComment(env, args, props);
+      else if (name === "github_close_pull_request") out = await toolClosePullRequest(env, args, props);
+      else if (name === "github_delete_branch") out = await toolDeleteBranch(env, args, props);
       else if (name === "github_get_capabilities") out = toolGetCapabilities(env);
       else throw new Error(`unknown tool: ${name}`);
       return jsonRpcResult(msg.id, { content: [{ type: "text", text: JSON.stringify(out) }] });
@@ -592,7 +823,7 @@ function consentPageHtml(details, handle) {
 <title>Authorize ${escapeHtml(details.clientName)}</title>
 <h1>Allow ${escapeHtml(details.clientName)} to act on GitHub as the dot agent?</h1>
 ${origin}
-<p>With this authorization, the app can, in allowlisted repositories only and under the dot agent identity: post comments on issues and pull requests, update issue and pull request titles and bodies, mark pull requests ready for review or convert them back to drafts, and close issues.</p>
+<p>With this authorization, the app can, in allowlisted repositories only and under the dot agent identity: post comments on issues and pull requests, edit comments it posted itself, update issue and pull request titles and bodies, mark pull requests ready for review or convert them back to drafts, close issues, close pull requests without merging them, and delete branches (only after confirming the branch's current head).</p>
 <p>Access will be sent to <strong>${escapeHtml(details.redirectHost)}</strong>.</p>
 ${loopback}
 <p>You will be redirected to GitHub to sign in. Only allowlisted GitHub accounts can complete this authorization.</p>
