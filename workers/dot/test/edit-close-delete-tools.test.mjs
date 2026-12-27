@@ -35,10 +35,11 @@ const store = {
   comments: {
     5001: { id: 5001, body: "original comment", html_url: "https://github.com/the9ball/.dotfiles/issues/42#issuecomment-5001", user: { login: BOT_LOGIN } },
     5002: { id: 5002, body: "someone else's comment", html_url: "https://github.com/the9ball/.dotfiles/issues/42#issuecomment-5002", user: { login: "the9ball" } },
+    5003: { id: 5003, body: "other bot's comment", html_url: "https://github.com/the9ball/.dotfiles/issues/42#issuecomment-5003", user: { login: "the9ball-muse-agent[bot]" } },
   },
   pulls: {
-    9: { id: 900, number: 9, state: "open", merged_at: null, html_url: "https://github.com/the9ball/.dotfiles/pull/9", user: { login: BOT_LOGIN } },
-    10: { id: 901, number: 10, state: "closed", merged_at: null, html_url: "https://github.com/the9ball/.dotfiles/pull/10", user: { login: BOT_LOGIN } },
+    9: { id: 900, number: 9, state: "open", merged_at: null, html_url: "https://github.com/the9ball/.dotfiles/pull/9", user: { login: BOT_LOGIN }, head: { ref: "pr-nine-branch" }, base: { ref: "main" } },
+    10: { id: 901, number: 10, state: "closed", merged_at: null, html_url: "https://github.com/the9ball/.dotfiles/pull/10", user: { login: BOT_LOGIN }, head: { ref: "pr-ten-branch" }, base: { ref: "main" } },
   },
   branches: { "feature-x": SHA_A, "topic/deep": SHA_C, main: SHA_B },
 };
@@ -50,6 +51,7 @@ let deleteKeepsRef = false;
 let moveHeadBeforeMutation = null;
 let postDeleteRefBehavior = null;
 let mutationApplied = false;
+let refNameOverride = null;
 function jsonResponse(status, obj) {
   return { ok: status >= 200 && status < 300, status, json: async () => obj, text: async () => JSON.stringify(obj) };
 }
@@ -72,6 +74,19 @@ globalThis.fetch = async (url, opts = {}) => {
       Object.assign(target, JSON.parse(opts.body));
       return jsonResponse(200, { ...target });
     }
+  }
+  if (url.startsWith("https://api.github.com/repos/the9ball/.dotfiles/pulls?") && method === "GET") {
+    // ブランチ削除の使用状況確認 (open な PR の head / base 照会) への応答
+    const query = new URL(url).searchParams;
+    const head = query.get("head");
+    const base = query.get("base");
+    const list = Object.values(store.pulls).filter((pr) => {
+      if (pr.state !== "open") return false;
+      if (head !== null) return head === `the9ball:${pr.head.ref}`;
+      if (base !== null) return pr.base.ref === base;
+      return true;
+    });
+    return jsonResponse(200, list);
   }
   const pullMatch = url.match(/\/repos\/the9ball\/\.dotfiles\/pulls\/(\d+)$/);
   if (pullMatch) {
@@ -116,6 +131,7 @@ globalThis.fetch = async (url, opts = {}) => {
     if (mutationApplied && postDeleteRefBehavior === "empty200") return jsonResponse(200, {});
     if (mutationApplied && postDeleteRefBehavior === "throw") throw new Error("connection reset");
     if (!(branch in store.branches)) return jsonResponse(404, { message: "Not Found" });
+    if (refNameOverride) return jsonResponse(200, { ref: refNameOverride, object: { sha: store.branches[branch], type: "commit" } });
     return jsonResponse(200, { ref: `refs/heads/${branch}`, object: { sha: store.branches[branch], type: "commit" } });
   }
   const deleteMatch = url.match(/\/repos\/the9ball\/\.dotfiles\/git\/refs\/heads\/(.+)$/);
@@ -156,6 +172,19 @@ assert.equal(patchCalls().length, 0);
 assert.equal(store.comments[5002].body, "someone else's comment");
 console.log("update comment other author PASS");
 
+// ---- コメント編集: 別の App の bot のコメントも拒否 (投稿者確認は自 bot との完全一致) ----
+calls.length = 0;
+await assert.rejects(
+  () => toolUpdateComment(env, {
+    repo: "the9ball/.dotfiles", comment_id: 5003, body: "rewrite other bot",
+    expected_body_sha256: sha256("other bot's comment"),
+  }, props),
+  /only comments posted by this agent's own GitHub App bot/
+);
+assert.equal(patchCalls().length, 0);
+assert.equal(store.comments[5003].body, "other bot's comment");
+console.log("update comment other bot PASS");
+
 // ---- コメント編集: 照合不一致・照合値の欠落・allowlist 外は拒否 ----
 await assert.rejects(
   () => toolUpdateComment(env, {
@@ -183,6 +212,26 @@ const auditPuts = [];
 const auditValues = [];
 const envAudit = { ...env, AUDIT: { put: async (k, v) => { auditPuts.push(k); auditValues.push(v); } } };
 commentPatchOverride = () => jsonResponse(200, {});
+await assert.rejects(
+  () => toolUpdateComment(envAudit, {
+    repo: "the9ball/.dotfiles", comment_id: 5001, body: "v2",
+    expected_body_sha256: sha256(store.comments[5001].body),
+  }, props),
+  /outcome is unknown/
+);
+assert.equal(auditPuts.length, 0);
+// 応答の本文が要求と違う場合も結果不明 (ID が一致していても成功にしない)
+commentPatchOverride = () => jsonResponse(200, { id: 5001, body: "different body", html_url: store.comments[5001].html_url, user: { login: BOT_LOGIN } });
+await assert.rejects(
+  () => toolUpdateComment(envAudit, {
+    repo: "the9ball/.dotfiles", comment_id: 5001, body: "v2",
+    expected_body_sha256: sha256(store.comments[5001].body),
+  }, props),
+  /outcome is unknown/
+);
+assert.equal(auditPuts.length, 0);
+// 応答の ID が対象と違う場合も結果不明 (本文が一致していても成功にしない)
+commentPatchOverride = (reqBody) => jsonResponse(200, { id: 9999, body: reqBody.body, html_url: store.comments[5001].html_url, user: { login: BOT_LOGIN } });
 await assert.rejects(
   () => toolUpdateComment(envAudit, {
     repo: "the9ball/.dotfiles", comment_id: 5001, body: "v2",
@@ -230,6 +279,12 @@ await assert.rejects(
   /outcome is unknown/
 );
 pullPatchOverride = () => jsonResponse(200, { id: 900, number: 9, state: "open", merged_at: null, html_url: store.pulls[9].html_url, user: { login: BOT_LOGIN } });
+await assert.rejects(
+  () => toolClosePullRequest(env, { repo: "the9ball/.dotfiles", number: 9 }, props),
+  /outcome is unknown/
+);
+// 応答の番号が対象と違う場合も結果不明 (ID と state が一致していても成功にしない)
+pullPatchOverride = () => jsonResponse(200, { id: 900, number: 999, state: "closed", merged_at: null, html_url: store.pulls[9].html_url, user: { login: BOT_LOGIN } });
 await assert.rejects(
   () => toolClosePullRequest(env, { repo: "the9ball/.dotfiles", number: 9 }, props),
   /outcome is unknown/
@@ -283,6 +338,13 @@ await assert.rejects(
   }, props),
   /default branch/
 );
+// 完全修飾名 (refs/heads/main) も、デフォルトブランチ照合を抜ける別表記として拒否
+await assert.rejects(
+  () => toolDeleteBranch(env, {
+    repo: "the9ball/.dotfiles", branch: "refs/heads/main", expected_oid: SHA_B,
+  }, props),
+  /unqualified branch name/
+);
 await assert.rejects(
   () => toolDeleteBranch(env, {
     repo: "the9ball/.dotfiles", branch: "no-such-branch", expected_oid: SHA_A,
@@ -311,6 +373,52 @@ await assert.rejects(
 );
 deleteKeepsRef = false;
 console.log("delete branch verification PASS");
+
+// ---- ブランチ削除: open な PR が head / base として使っているブランチは拒否 ----
+store.branches["pr-head-branch"] = SHA_A;
+store.pulls[11] = { id: 902, number: 11, state: "open", merged_at: null, html_url: "https://github.com/the9ball/.dotfiles/pull/11", user: { login: BOT_LOGIN }, head: { ref: "pr-head-branch" }, base: { ref: "main" } };
+calls.length = 0;
+await assert.rejects(
+  () => toolDeleteBranch(env, {
+    repo: "the9ball/.dotfiles", branch: "pr-head-branch", expected_oid: SHA_A,
+  }, props),
+  /used by open pull request/
+);
+assert.equal(graphqlCalls().length, 0);
+assert.equal(store.branches["pr-head-branch"], SHA_A);
+store.branches["pr-base-branch"] = SHA_A;
+store.pulls[12] = { id: 903, number: 12, state: "open", merged_at: null, html_url: "https://github.com/the9ball/.dotfiles/pull/12", user: { login: BOT_LOGIN }, head: { ref: "some-other-branch" }, base: { ref: "pr-base-branch" } };
+await assert.rejects(
+  () => toolDeleteBranch(env, {
+    repo: "the9ball/.dotfiles", branch: "pr-base-branch", expected_oid: SHA_A,
+  }, props),
+  /used by open pull request/
+);
+assert.equal(graphqlCalls().length, 0);
+assert.equal(store.branches["pr-base-branch"], SHA_A);
+// 閉じた PR が head として使っているブランチは削除できる
+store.branches["pr-ten-branch"] = SHA_A;
+const deletedClosedPrBranch = await toolDeleteBranch(env, {
+  repo: "the9ball/.dotfiles", branch: "pr-ten-branch", expected_oid: SHA_A,
+}, props);
+assert.equal(deletedClosedPrBranch.deleted, true);
+assert.ok(!("pr-ten-branch" in store.branches));
+console.log("delete branch open pull request use PASS");
+
+// ---- ブランチ削除: 照会応答の ref 名が対象と違う場合は拒否 (削除を実行しない) ----
+store.branches["feature-refname"] = SHA_A;
+calls.length = 0;
+refNameOverride = "refs/heads/some-other-branch";
+await assert.rejects(
+  () => toolDeleteBranch(env, {
+    repo: "the9ball/.dotfiles", branch: "feature-refname", expected_oid: SHA_A,
+  }, props),
+  /did not confirm the requested ref/
+);
+refNameOverride = null;
+assert.equal(graphqlCalls().length, 0);
+assert.equal(store.branches["feature-refname"], SHA_A);
+console.log("delete branch ref name verification PASS");
 
 // ---- ブランチ削除: 照合の後に先端が動いたら、動いた先端を消さず拒否する ----
 store.branches["feature-race"] = SHA_A;

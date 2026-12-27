@@ -542,10 +542,13 @@ async function toolClosePullRequest(env, args, props) {
 // 現在の先端を固定し、afterOid にゼロ OID を指定する条件付き更新として
 // 実行する。照合の後に先端が動いていた場合、別の先端を消すのではなく
 // 前提条件の不一致 (STALE_DATA) で拒否される。デフォルトブランチは
-// 削除しない。削除後は ref が消えていることを厳格な照合で再確認して
-// から成功とする。再確認で ref の状態が判定できない場合 (不正な応答・
-// 通信失敗) は結果不明として扱い、成功の監査ログも書かない
-// (muse Worker と同じ規則)。
+// 削除しない。open な PR が head / base として使っているブランチも
+// 削除しない (head ブランチを消すとその PR は閉じ、base ブランチを
+// 消すとその PR に影響する事故は、先端 OID の照合では防げないため、
+// 削除前に open な PR の使用状況を確認する)。削除後は ref が消えて
+// いることを厳格な照合で再確認してから成功とする。再確認で ref の
+// 状態が判定できない場合 (不正な応答・通信失敗) は結果不明として
+// 扱い、成功の監査ログも書かない (muse Worker と同じ規則)。
 const DELETE_BRANCH_MUTATION =
   "mutation($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }";
 const ZERO_OID = "0".repeat(40);
@@ -568,6 +571,25 @@ async function toolDeleteBranch(env, args, props) {
   if (!current) throw new Error(`branch not found: ${branch}`);
   if (current.toLowerCase() !== args.expected_oid.toLowerCase()) {
     throw new Error("branch head mismatch: the branch's current head does not match expected_oid; re-read the current head and retry");
+  }
+  // open な PR が head / base として使っているブランチは削除しない。
+  // head の照会は同一リポジトリ内の head (所有者:ブランチ名) に限る
+  // (フォーク側の同名ブランチはこのリポジトリのブランチではない)。
+  // base の照会は、このリポジトリのブランチを対象にする PR をすべて拾う。
+  const owner = repo.split("/")[0];
+  const headUse = await githubRequest(env, "GET", `/repos/${repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${branch}`)}&per_page=100`, undefined, "pull request usage lookup");
+  const baseUse = await githubRequest(env, "GET", `/repos/${repo}/pulls?state=open&base=${encodeURIComponent(branch)}&per_page=100`, undefined, "pull request usage lookup");
+  if (!Array.isArray(headUse) || !Array.isArray(baseUse)) {
+    throw new Error("github branch deletion: could not confirm whether open pull requests use this branch; check before retrying");
+  }
+  const usedBy = [];
+  for (const [prs, role] of [[headUse, "head"], [baseUse, "base"]]) {
+    for (const pr of prs) {
+      usedBy.push(pr && typeof pr.number === "number" ? `#${pr.number} (${role})` : `an open pull request (${role})`);
+    }
+  }
+  if (usedBy.length > 0) {
+    throw new Error(`branch is used by open pull request(s) (${usedBy.join(", ")}); close or retarget those pull requests before deleting the branch`);
   }
   const variables = {
     input: {
@@ -705,7 +727,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_delete_branch",
-  description: "Delete a branch as this agent's GitHub App bot. repo must be in the Worker's allowlist. expected_oid (the branch's current head commit OID, 40 hex chars) is required. The deletion runs as a conditional update pinned to expected_oid, so if the branch's head has moved it is refused rather than deleting the moved head. The repository's default branch cannot be deleted. After deleting, the tool re-reads the ref and succeeds only when it is verifiably gone.",
+  description: "Delete a branch as this agent's GitHub App bot. repo must be in the Worker's allowlist. expected_oid (the branch's current head commit OID, 40 hex chars) is required. The deletion runs as a conditional update pinned to expected_oid, so if the branch's head has moved it is refused rather than deleting the moved head. The repository's default branch cannot be deleted. A branch that an open pull request uses as its head or base also cannot be deleted: deleting a head branch closes that pull request, and deleting a base branch affects the pull requests targeting it, so the tool checks for open pull requests using the branch and refuses when any exist. After deleting, the tool re-reads the ref and succeeds only when it is verifiably gone.",
   inputSchema: {
     type: "object",
     properties: {
