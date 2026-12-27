@@ -44,6 +44,7 @@ function resetStore() {
 resetStore();
 
 const calls = [];
+let issueGetOverride = null;
 let addLabelsOverride = null;
 let removeLabelOverride = null;
 let createLabelOverride = null;
@@ -57,6 +58,7 @@ globalThis.fetch = async (url, opts = {}) => {
     return jsonResponse(201, { token: "test-token", expires_at: new Date(Date.now() + 3600e3).toISOString() });
   }
   if (url === "https://api.github.com/repos/the9ball/.dotfiles/issues/42" && method === "GET") {
+    if (issueGetOverride) return issueGetOverride();
     return jsonResponse(200, {
       id: 4200, number: 42,
       html_url: "https://github.com/the9ball/.dotfiles/issues/42",
@@ -304,6 +306,92 @@ await assert.rejects(
 createLabelOverride = null;
 assert.equal(auditPuts.length, 0);
 console.log("create label response verification PASS");
+
+// ---- 事前状態のラベル一覧が不正な応答は空とみなさず fail-closed (付与) ----
+resetStore();
+calls.length = 0;
+auditPuts.length = 0;
+issueGetOverride = () => jsonResponse(200, {
+  id: 4200, number: 42, html_url: "https://github.com/the9ball/.dotfiles/issues/42", labels: null,
+});
+await assert.rejects(
+  () => toolAddLabels(envAudit, { repo: "the9ball/.dotfiles", number: 42, labels: ["enhancement"] }),
+  /label state is unknown/
+);
+issueGetOverride = () => jsonResponse(200, {
+  id: 4200, number: 42, html_url: "https://github.com/the9ball/.dotfiles/issues/42", labels: [{ id: 1 }],
+});
+await assert.rejects(
+  () => toolAddLabels(envAudit, { repo: "the9ball/.dotfiles", number: 42, labels: ["enhancement"] }),
+  /label state is unknown/
+);
+issueGetOverride = null;
+assert.equal(labelPostCalls().length, 0);
+assert.equal(auditPuts.length, 0);
+console.log("add labels malformed current state PASS");
+
+// ---- 事前状態のラベル一覧が不正な応答は空とみなさず fail-closed (取り外し) ----
+resetStore();
+calls.length = 0;
+auditPuts.length = 0;
+issueGetOverride = () => jsonResponse(200, {
+  id: 4200, number: 42, html_url: "https://github.com/the9ball/.dotfiles/issues/42", labels: null,
+});
+await assert.rejects(
+  () => toolRemoveLabel(envAudit, { repo: "the9ball/.dotfiles", number: 42, label: "bug" }),
+  /label state is unknown/
+);
+issueGetOverride = null;
+assert.equal(labelDeleteCalls().length, 0);
+assert.equal(auditPuts.length, 0);
+console.log("remove label malformed current state PASS");
+
+// ---- ラベル名 "." と ".." はパス逸脱のため拒否する ----
+resetStore();
+await assert.rejects(
+  () => toolAddLabels(env, { repo: "the9ball/.dotfiles", number: 42, labels: [".."] }),
+  /must not be/
+);
+await assert.rejects(
+  () => toolRemoveLabel(env, { repo: "the9ball/.dotfiles", number: 42, label: "." }),
+  /must not be/
+);
+await assert.rejects(
+  () => toolCreateLabel(env, { repo: "the9ball/.dotfiles", name: "..", color: "aabbcc" }),
+  /must not be/
+);
+console.log("dot-segment label names PASS");
+
+// ---- ラベル作成: 応答の説明が不一致・欠落なら結果不明で、監査も書かない ----
+resetStore();
+auditPuts.length = 0;
+createLabelOverride = () => jsonResponse(201, { id: 556, name: "desc-label", color: "aabbcc", description: "something else" });
+await assert.rejects(
+  () => toolCreateLabel(envAudit, { repo: "the9ball/.dotfiles", name: "desc-label", color: "aabbcc", description: "want" }),
+  /outcome is unknown/
+);
+createLabelOverride = () => jsonResponse(201, { id: 557, name: "desc-label", color: "aabbcc", description: null });
+await assert.rejects(
+  () => toolCreateLabel(envAudit, { repo: "the9ball/.dotfiles", name: "desc-label", color: "aabbcc", description: "want" }),
+  /outcome is unknown/
+);
+createLabelOverride = () => jsonResponse(201, { id: 558, name: "desc-label", color: "aabbcc" });
+await assert.rejects(
+  () => toolCreateLabel(envAudit, { repo: "the9ball/.dotfiles", name: "desc-label", color: "aabbcc" }),
+  /outcome is unknown/
+);
+createLabelOverride = null;
+assert.equal(auditPuts.length, 0);
+console.log("create label description verification PASS");
+
+// ---- ラベル作成: 既存ラベルの説明が文字列でない場合は状態不明として拒否 ----
+resetStore();
+store.repoLabels["weird-desc"] = { id: 9, name: "weird-desc", color: "aabbcc", description: 123 };
+await assert.rejects(
+  () => toolCreateLabel(env, { repo: "the9ball/.dotfiles", name: "weird-desc", color: "aabbcc" }),
+  /label state is unknown/
+);
+console.log("create label malformed existing description PASS");
 
 // ---- handleMcp の分岐: github_add_labels / github_create_label が実際に届く ----
 resetStore();

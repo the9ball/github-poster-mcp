@@ -626,9 +626,16 @@ async function toolDeleteBranch(env, args, props) {
 // 確認できない応答は結果不明として扱う (成功の監査ログも書かない)。
 // ラベル名の同一性は大文字小文字を区別しない (GitHub のラベル名は
 // 大文字小文字を区別せず一意)。
+// 事前状態のラベル一覧が不正な応答 (null や名前のない要素) は空とは
+// みなさず fail-closed とする。ラベル名の "." と ".." は
+// encodeURIComponent を素通りして URL のパス正規化で別の endpoint へ
+// 化けるため、名前として拒否する。
 function requireLabelName(value, name) {
   if (typeof value !== "string" || value.length === 0 || value.length > 50 || value.trim().length === 0) {
     throw new Error(`${name} must be a string of 1..50 chars`);
+  }
+  if (value === "." || value === "..") {
+    throw new Error(`${name} must not be "." or ".."`);
   }
 }
 
@@ -653,6 +660,16 @@ function labelNamesOf(labels) {
   return names;
 }
 
+// ラベルの説明を正規化する。GitHub は説明なしを null で返すため、null は
+// 空文字と等価として扱う。説明が欠落している・文字列でない場合は属性を
+// 確認できないため null を返し、呼び出し側で結果不明に倒す。
+function labelDescriptionOf(label) {
+  if (!label || typeof label !== "object") return null;
+  if (label.description === null) return "";
+  if (typeof label.description === "string") return label.description;
+  return null;
+}
+
 async function toolAddLabels(env, args, props) {
   const { repo, number, task_id } = args || {};
   requireAllowedRepo(env, repo);
@@ -673,7 +690,11 @@ async function toolAddLabels(env, args, props) {
   if (!current || current.number !== number || typeof current.id !== "number") {
     throw new Error("could not confirm the target issue / pull request");
   }
-  const attached = labelNamesOf(current.labels) || [];
+  const attached = labelNamesOf(current.labels);
+  if (!attached) {
+    // 事前状態のラベル一覧が不正な応答は空とみなさない (fail-closed)。
+    throw new Error("github label addition: the target lookup response did not include a valid label list; the label state is unknown, so check before retrying");
+  }
   const toAdd = requested.filter((l) => !attached.some((n) => sameLabelName(n, l)));
   if (toAdd.length === 0) {
     // すべて付いているなら何もしない (冪等)。監査ログも書かない。
@@ -700,7 +721,12 @@ async function toolRemoveLabel(env, args, props) {
   if (!current || current.number !== number || typeof current.id !== "number") {
     throw new Error("could not confirm the target issue / pull request");
   }
-  const attached = labelNamesOf(current.labels) || [];
+  const attached = labelNamesOf(current.labels);
+  if (!attached) {
+    // 事前状態のラベル一覧が不正な応答は空とみなさない (fail-closed)。
+    // 空と誤認すると、付いていないことへの成功 (changed: false) を偽る。
+    throw new Error("github label removal: the target lookup response did not include a valid label list; the label state is unknown, so check before retrying");
+  }
   if (!attached.some((n) => sameLabelName(n, label))) {
     // 付いていないなら何もしない (冪等)。監査ログも書かない。
     return { id: current.id, number, url: current.html_url, labels: attached, changed: false };
@@ -720,7 +746,7 @@ async function toolRemoveLabel(env, args, props) {
 // リポジトリのラベルを名前で取得する。ラベルがなければ null。
 // 「不在」と言えるのは 404 のときだけとする。200 の応答は、対象の
 // ラベルそのものであること (名前が大文字小文字を除いて一致し、ID を
-// 持つこと) を確認する。不正な応答や通信失敗は、ラベルの状態が
+// 持ち、説明が文字列または null であること) を確認する。不正な応答や通信失敗は、ラベルの状態が
 // 分からないため結果不明として投げる (getRefShaOrNull と同じ規則)。
 async function getLabelOrNull(env, repo, name) {
   const token = await getInstallationToken(env);
@@ -740,7 +766,7 @@ async function getLabelOrNull(env, repo, name) {
     throw new Error("github label lookup: the response could not be read; the label state is unknown, so check before retrying");
   }
   if (!res.ok) throw new Error(`github label lookup failed: ${res.status} ${JSON.stringify(data).slice(0, 300)}`);
-  if (!data || typeof data.id !== "number" || !sameLabelName(data.name, name)) {
+  if (!data || typeof data.id !== "number" || !sameLabelName(data.name, name) || labelDescriptionOf(data) === null) {
     throw new Error("github label lookup: the response did not confirm the requested label; the label state is unknown, so check before retrying");
   }
   return data;
@@ -761,7 +787,9 @@ async function toolCreateLabel(env, args, props) {
   const existing = await getLabelOrNull(env, repo, name);
   if (existing) {
     const existingColor = typeof existing.color === "string" ? existing.color.replace(/^#/, "").toLowerCase() : "";
-    const existingDescription = typeof existing.description === "string" ? existing.description : "";
+    // getLabelOrNull が説明の型 (文字列または null) を確認済みのため、
+    // ここでは null を空文字へ正規化するだけでよい。
+    const existingDescription = labelDescriptionOf(existing);
     if (existingColor === color && existingDescription === description) {
       // 同名・同一属性なら何もしない (冪等)。監査ログも書かない。
       return { id: existing.id, name: existing.name, color: existingColor, description: existingDescription, created: false };
@@ -771,18 +799,21 @@ async function toolCreateLabel(env, args, props) {
   const payload = { name, color };
   if (description) payload.description = description;
   const data = await githubRequest(env, "POST", `/repos/${repo}/labels`, payload, "label creation");
-  // 応答の事後確認: 応答が要求したラベルそのもの (名前と色が一致) で
-  // あることを確認してから成功とする。
+  // 応答の事後確認: 応答が要求したラベルそのもの (名前・色・説明が一致)
+  // であることを確認してから成功とする。説明が欠落・不一致の応答は
+  // 確認できたとは言わず、結果不明として成功の監査ログも書かない。
+  const confirmedDescription = data !== null && typeof data === "object" ? labelDescriptionOf(data) : null;
   const confirmed = data !== null && typeof data === "object"
     && typeof data.id === "number"
     && sameLabelName(data.name, name)
-    && typeof data.color === "string" && data.color.replace(/^#/, "").toLowerCase() === color;
+    && typeof data.color === "string" && data.color.replace(/^#/, "").toLowerCase() === color
+    && confirmedDescription === description;
   if (!confirmed) {
     throw new Error("github label creation: the request was sent but the outcome is unknown (the response did not confirm the requested label); it may already have been created, so check before retrying");
   }
   const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "dot", tool: "github_create_label", repo, label_id: data.id, name: data.name, color, task_id: task_id || null };
   await writeAudit(env, audit, props, data.id);
-  return { id: data.id, name: data.name, color, description: typeof data.description === "string" ? data.description : description, created: true };
+  return { id: data.id, name: data.name, color, description: confirmedDescription, created: true };
 }
 
 // ---- 対応範囲の照会 (読み取り専用) ----
