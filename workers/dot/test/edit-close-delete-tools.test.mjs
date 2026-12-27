@@ -47,6 +47,7 @@ const store = {
 const calls = [];
 let commentPatchOverride = null;
 let pullPatchOverride = null;
+let pullListOverride = null;
 let deleteKeepsRef = false;
 let moveHeadBeforeMutation = null;
 let postDeleteRefBehavior = null;
@@ -76,12 +77,16 @@ globalThis.fetch = async (url, opts = {}) => {
     }
   }
   if (url.startsWith("https://api.github.com/repos/the9ball/.dotfiles/pulls?") && method === "GET") {
-    // ブランチ削除の使用状況確認 (open な PR の head / base 照会) への応答
+    // ブランチ削除の使用状況確認 (open な PR の head / base 照会) への応答。
+    // 要求の state を見て絞り込む (GitHub の既定は open)。state を無視して
+    // open だけを返すと、実装が state=all 等へ変わっても検出できない。
+    if (pullListOverride) return pullListOverride();
     const query = new URL(url).searchParams;
     const head = query.get("head");
     const base = query.get("base");
+    const state = query.get("state") || "open";
     const list = Object.values(store.pulls).filter((pr) => {
-      if (pr.state !== "open") return false;
+      if (state !== "all" && pr.state !== state) return false;
       if (head !== null) return head === `the9ball:${pr.head.ref}`;
       if (base !== null) return pr.base.ref === base;
       return true;
@@ -404,6 +409,21 @@ const deletedClosedPrBranch = await toolDeleteBranch(env, {
 assert.equal(deletedClosedPrBranch.deleted, true);
 assert.ok(!("pr-ten-branch" in store.branches));
 console.log("delete branch open pull request use PASS");
+
+// ---- ブランチ削除: 使用状況の照会応答が配列でなければ使用状況を確認できないとして拒否 ----
+store.branches["feature-badlist"] = SHA_A;
+calls.length = 0;
+pullListOverride = () => jsonResponse(200, { message: "not a list" });
+await assert.rejects(
+  () => toolDeleteBranch(env, {
+    repo: "the9ball/.dotfiles", branch: "feature-badlist", expected_oid: SHA_A,
+  }, props),
+  /could not confirm whether open pull requests use this branch/
+);
+pullListOverride = null;
+assert.equal(graphqlCalls().length, 0);
+assert.equal(store.branches["feature-badlist"], SHA_A);
+console.log("delete branch malformed usage list PASS");
 
 // ---- ブランチ削除: 照会応答の ref 名が対象と違う場合は拒否 (削除を実行しない) ----
 store.branches["feature-refname"] = SHA_A;
