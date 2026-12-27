@@ -1,14 +1,15 @@
 import assert from "node:assert";
 
-// src/index.js からツール実装と TOOLS を取り出す (export していないため該当範囲を評価)
+// src/index.js からツール実装・TOOLS・handleMcp を取り出す
+// (export していないため handleMcp の直後までを評価)
 import { readFileSync } from "node:fs";
 const src = readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
 const start = src.indexOf("const TOKEN_CACHE");
-const end = src.indexOf("function jsonRpcResult");
+const end = src.indexOf("const McpApiHandler");
 assert.ok(start >= 0 && end > start, "extraction markers found");
 const code = src.slice(start, end) +
-  "\n;({ toolGetCapabilities, parseAllowlist, TOOLS });";
-const { toolGetCapabilities, parseAllowlist, TOOLS } = eval(code);
+  "\n;({ toolGetCapabilities, parseAllowlist, TOOLS, handleMcp });";
+const { toolGetCapabilities, parseAllowlist, TOOLS, handleMcp } = eval(code);
 
 // 副作用の検証: capabilities は fetch を一切呼ばない
 let fetchCalls = 0;
@@ -37,3 +38,18 @@ assert.deepEqual(empty.allowed_repos, []);
 assert.equal(empty.agent, "dot");
 assert.equal(fetchCalls, 0);
 console.log("capabilities: empty allowlist PASS");
+
+// ---- handleMcp 経由の tools/call (ディスパッチの分岐を通し、監査ログを書かない) ----
+let auditPuts = 0;
+const auditEnv = { ...env, AUDIT: { put: async () => { auditPuts++; } } };
+const mcpReq = (msg) => ({ json: async () => msg });
+const routed = await handleMcp(auditEnv, mcpReq({
+  jsonrpc: "2.0", id: 1, method: "tools/call",
+  params: { name: "github_get_capabilities", arguments: {} },
+}), { login: "the9ball" });
+assert.equal(routed.error, undefined);
+assert.equal(routed.result.isError, undefined);
+assert.deepEqual(JSON.parse(routed.result.content[0].text), caps);
+assert.equal(auditPuts, 0);
+assert.equal(fetchCalls, 0);
+console.log("capabilities: handleMcp route PASS");

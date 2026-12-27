@@ -7,8 +7,9 @@
 
 - GitHub App（PoC は Muse 用 1 つ）の秘密鍵は Cloudflare Worker の secret にのみ置く。
 - エージェントは MCP (Streamable HTTP, POST /mcp) の tools/call で投稿と
-  対応範囲の照会を依頼する。認証はエージェントごとの Bearer トークン
-  (secret AGENT_TOKEN)。
+  対応範囲の照会を依頼する。認証は Worker ごとに異なり、Muse 用 Worker は
+  Bearer トークン (secret AGENT_TOKEN)、dot 用 Worker は OAuth 2.1
+  (上流は GitHub OAuth で、許可する GitHub ログインは the9ball のみ)。
 - Worker が JWT (RS256) 署名 → installation token 発行 → GitHub API 投稿を行う。
   GitHub の秘密鍵は PKCS#1 形式で配布されるため、WebCrypto 用に PKCS#8 へ変換する
   ロジックを内蔵 (workers/muse/test/keyconv.test.mjs で検証済み)。
