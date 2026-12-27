@@ -329,30 +329,6 @@ async function getFromGitHub(env, path, what) {
   return data;
 }
 
-// DELETE 呼び出し。成功時は 204 (本文なし) のため JSON は読まない。
-// 送信後の通信失敗は結果不明として扱い、「適用済みの可能性があるため
-// 再試行前に確認する」旨を含めて返す (作成・更新系と同じ方針)。
-// 呼び出し側は削除後の再確認で成否を検証する。
-async function deleteFromGitHub(env, path, what) {
-  const token = await getInstallationToken(env);
-  let res;
-  try {
-    res = await fetch(`https://api.github.com${path}`, {
-      method: "DELETE",
-      headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp" },
-    });
-  } catch (e) {
-    throw new Error(`github ${what}: the request was sent but the outcome is unknown (${e.message}); it may already have been applied, so check before retrying`);
-  }
-  if (!res.ok) {
-    let detail = "";
-    try { detail = JSON.stringify(await res.json()).slice(0, 300); } catch (_) { /* エラー本文がない場合は詳細なし */ }
-    const hint = res.status >= 500 ? "; it may already have been applied, so check before retrying" : "";
-    throw new Error(`github ${what} failed: ${res.status} ${detail}${hint}`);
-  }
-  return true;
-}
-
 // ---- ツール実装 ----
 async function toolPostComment(env, args) {
   const { repo, number, body, task_id } = args || {};
@@ -530,18 +506,37 @@ async function toolCreateCommit(env, args) {
   return { oid: commit.oid, url: commit.url, branch };
 }
 
+// ブランチの現在の先端 SHA を返す。ブランチがなければ null。
+// 「不在」と言えるのは、対象 ref そのものへの 404 のときだけとする。
+// 200 の応答は、対象 ref と正しい形式のコミット OID を含むことを厳格に
+// 確認する。形式が不正な 200 ({} 等) や通信失敗は、ref の状態が分からない
+// ため結果不明として投げる (不在と取り違えて、削除の成功などを誤って
+// 確定させないため)。
 async function getRefShaOrNull(env, repo, branch) {
   const token = await getInstallationToken(env);
   // ブランチ名は URL のパスに埋めるため、セグメントごとにエンコードする
   // (# や % を含む名前をそのまま入れると、別のブランチを参照してしまう)。
   const encodedBranch = branch.split("/").map(encodeURIComponent).join("/");
-  const res = await fetch(`https://api.github.com/repos/${repo}/git/ref/heads/${encodedBranch}`, {
-    headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp" },
-  });
+  let res;
+  try {
+    res = await fetch(`https://api.github.com/repos/${repo}/git/ref/heads/${encodedBranch}`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp" },
+    });
+  } catch (e) {
+    throw new Error(`github ref lookup: the request failed (${e.message}); the ref state is unknown, so check before retrying`);
+  }
   if (res.status === 404) return null;
-  const data = await res.json();
+  let data;
+  try {
+    data = await res.json();
+  } catch (e) {
+    throw new Error("github ref lookup: the response could not be read; the ref state is unknown, so check before retrying");
+  }
   if (!res.ok) throw new Error(`github ref lookup failed: ${res.status} ${JSON.stringify(data).slice(0, 300)}`);
-  return data && data.object && typeof data.object.sha === "string" ? data.object.sha : null;
+  if (!data || data.ref !== `refs/heads/${branch}` || !data.object || typeof data.object.sha !== "string" || !/^[0-9a-fA-F]{40}$/.test(data.object.sha)) {
+    throw new Error("github ref lookup: the response did not confirm the requested ref and a valid commit oid; the ref state is unknown, so check before retrying");
+  }
+  return data.object.sha;
 }
 
 async function toolCreateBranch(env, args) {
@@ -843,9 +838,18 @@ async function toolClosePullRequest(env, args) {
 }
 
 // ブランチ削除は、先端が動いたブランチを誤って消す事故を防ぐため、
-// 削除前に現在の先端 OID と expected_oid の一致を必須にする。
-// デフォルトブランチは削除しない。削除後は ref が消えていることを
-// 再確認してから成功とする。
+// 現在の先端 OID と expected_oid の一致を必須にする。削除そのものも、
+// REST の無条件 DELETE ではなく、GraphQL updateRefs で beforeOid に
+// 現在の先端を固定し、afterOid にゼロ OID を指定する条件付き更新として
+// 実行する。照合の後に先端が動いていた場合、別の先端を消すのではなく
+// 前提条件の不一致 (STALE_DATA) で拒否される。デフォルトブランチは
+// 削除しない。削除後は ref が消えていることを厳格な照合で再確認して
+// から成功とする。再確認で ref の状態が判定できない場合 (不正な応答・
+// 通信失敗) は結果不明として扱い、成功の監査ログも書かない。
+const DELETE_BRANCH_MUTATION =
+  "mutation($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }";
+const ZERO_OID = "0".repeat(40);
+
 async function toolDeleteBranch(env, args) {
   const { repo, branch, task_id } = args || {};
   requireAllowedRepo(env, repo);
@@ -856,14 +860,38 @@ async function toolDeleteBranch(env, args) {
   const repoData = await getFromGitHub(env, `/repos/${repo}`, "repo lookup");
   if (typeof repoData.default_branch !== "string" || repoData.default_branch.length === 0) throw new Error("could not determine the default branch");
   if (branch === repoData.default_branch) throw new Error("the default branch cannot be deleted");
+  if (typeof repoData.node_id !== "string" || repoData.node_id.length === 0) throw new Error("could not determine the repository id");
   const current = await getRefShaOrNull(env, repo, branch);
   if (!current) throw new Error(`branch not found: ${branch}`);
   if (current.toLowerCase() !== args.expected_oid.toLowerCase()) {
     throw new Error("branch head mismatch: the branch's current head does not match expected_oid; re-read the current head and retry");
   }
-  const encodedBranch = branch.split("/").map(encodeURIComponent).join("/");
-  await deleteFromGitHub(env, `/repos/${repo}/git/refs/heads/${encodedBranch}`, "branch deletion");
-  const remaining = await getRefShaOrNull(env, repo, branch);
+  const variables = {
+    input: {
+      repositoryId: repoData.node_id,
+      refs: [{ name: `refs/heads/${branch}`, afterOid: ZERO_OID, beforeOid: current }],
+    },
+  };
+  let data;
+  try {
+    data = await graphqlToGitHub(env, DELETE_BRANCH_MUTATION, variables, "branch deletion");
+  } catch (e) {
+    // graphqlToGitHub の結果不明メッセージは作成系の文言 (created) を含む
+    // ため、削除の文言に包み直す。確定した拒否 (STALE_DATA 等) はそのまま。
+    if (/outcome is unknown/.test(e.message)) {
+      throw new Error("github branch deletion: the request was sent but the outcome is unknown; it may already have been applied, so check before retrying");
+    }
+    throw e;
+  }
+  if (!data || typeof data.updateRefs !== "object" || data.updateRefs === null) {
+    throw new Error("github branch deletion: the request was sent but the outcome is unknown (the response did not confirm the update); it may already have been applied, so check before retrying");
+  }
+  let remaining;
+  try {
+    remaining = await getRefShaOrNull(env, repo, branch);
+  } catch (e) {
+    throw new Error(`github branch deletion: the request was sent but the outcome is unknown (the post-delete check failed: ${e.message}); it may already have been applied, so check before retrying`);
+  }
   if (remaining) {
     throw new Error("github branch deletion: the request was sent but the branch still exists; check before retrying");
   }
@@ -1061,7 +1089,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_delete_branch",
-  description: "Delete a branch as this agent's GitHub App bot. repo must be in the Worker's allowlist. expected_oid (the branch's current head commit OID, 40 hex chars) is required, and the deletion is refused when the branch's head has moved. The repository's default branch cannot be deleted. After deleting, the tool re-reads the ref and succeeds only when it is gone.",
+  description: "Delete a branch as this agent's GitHub App bot. repo must be in the Worker's allowlist. expected_oid (the branch's current head commit OID, 40 hex chars) is required. The deletion runs as a conditional update pinned to expected_oid, so if the branch's head has moved it is refused rather than deleting the moved head. The repository's default branch cannot be deleted. After deleting, the tool re-reads the ref and succeeds only when it is verifiably gone.",
   inputSchema: {
     type: "object",
     properties: {

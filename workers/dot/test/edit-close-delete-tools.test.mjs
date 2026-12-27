@@ -47,6 +47,9 @@ const calls = [];
 let commentPatchOverride = null;
 let pullPatchOverride = null;
 let deleteKeepsRef = false;
+let moveHeadBeforeMutation = null;
+let postDeleteRefBehavior = null;
+let mutationApplied = false;
 function jsonResponse(status, obj) {
   return { ok: status >= 200 && status < 300, status, json: async () => obj, text: async () => JSON.stringify(obj) };
 }
@@ -82,11 +85,36 @@ globalThis.fetch = async (url, opts = {}) => {
     }
   }
   if (url === "https://api.github.com/repos/the9ball/.dotfiles" && method === "GET") {
-    return jsonResponse(200, { default_branch: "main" });
+    return jsonResponse(200, { default_branch: "main", node_id: "REPO_NODE_ID" });
+  }
+  if (url === "https://api.github.com/graphql" && method === "POST") {
+    const payload = JSON.parse(opts.body);
+    if (typeof payload.query === "string" && payload.query.includes("updateRefs")) {
+      const input = payload.variables.input;
+      const refUpdate = input.refs[0];
+      const branch = refUpdate.name.replace(/^refs\/heads\//, "");
+      if (moveHeadBeforeMutation) {
+        // 照合 (GET) の後、mutation の前に別経路で先端が動いた状況を再現する
+        store.branches[branch] = moveHeadBeforeMutation;
+        moveHeadBeforeMutation = null;
+      }
+      if (input.repositoryId !== "REPO_NODE_ID" || store.branches[branch] !== refUpdate.beforeOid) {
+        return jsonResponse(200, {
+          data: { updateRefs: null },
+          errors: [{ type: "STALE_DATA", message: "Invalid beforeOid: the ref has moved" }],
+        });
+      }
+      if (!deleteKeepsRef) delete store.branches[branch];
+      mutationApplied = true;
+      return jsonResponse(200, { data: { updateRefs: { clientMutationId: null } } });
+    }
+    throw new Error(`unexpected graphql: ${payload.query}`);
   }
   const refMatch = url.match(/\/repos\/the9ball\/\.dotfiles\/git\/ref\/heads\/(.+)$/);
   if (refMatch && method === "GET") {
     const branch = refMatch[1].split("/").map(decodeURIComponent).join("/");
+    if (mutationApplied && postDeleteRefBehavior === "empty200") return jsonResponse(200, {});
+    if (mutationApplied && postDeleteRefBehavior === "throw") throw new Error("connection reset");
     if (!(branch in store.branches)) return jsonResponse(404, { message: "Not Found" });
     return jsonResponse(200, { ref: `refs/heads/${branch}`, object: { sha: store.branches[branch], type: "commit" } });
   }
@@ -100,6 +128,7 @@ globalThis.fetch = async (url, opts = {}) => {
 };
 const patchCalls = () => calls.filter((c) => c.method === "PATCH");
 const deleteCalls = () => calls.filter((c) => c.method === "DELETE");
+const graphqlCalls = () => calls.filter((c) => c.url === "https://api.github.com/graphql");
 
 // ---- コメント編集: 正常系 (自 bot のコメント) ----
 calls.length = 0;
@@ -212,7 +241,7 @@ await assert.rejects(
 );
 console.log("close pull request response verification PASS");
 
-// ---- ブランチ削除: 正常系 ----
+// ---- ブランチ削除: 正常系 (GraphQL の条件付き更新で削除する) ----
 calls.length = 0;
 const deleted = await toolDeleteBranch(env, {
   repo: "the9ball/.dotfiles", branch: "feature-x", expected_oid: SHA_A,
@@ -220,7 +249,14 @@ const deleted = await toolDeleteBranch(env, {
 assert.equal(deleted.deleted, true);
 assert.equal(deleted.deleted_oid, SHA_A);
 assert.ok(!("feature-x" in store.branches));
-assert.equal(deleteCalls().length, 1);
+// 無条件の REST DELETE は使わず、beforeOid を固定した updateRefs で消す
+assert.equal(deleteCalls().length, 0);
+assert.equal(graphqlCalls().length, 1);
+const mutationBody = JSON.parse(graphqlCalls()[0].opts.body);
+assert.equal(mutationBody.variables.input.repositoryId, "REPO_NODE_ID");
+assert.deepEqual(mutationBody.variables.input.refs, [
+  { name: "refs/heads/feature-x", afterOid: "0".repeat(40), beforeOid: SHA_A },
+]);
 const deletedDeep = await toolDeleteBranch(env, {
   repo: "the9ball/.dotfiles", branch: "topic/deep", expected_oid: SHA_C,
 }, props);
@@ -260,6 +296,7 @@ await assert.rejects(
   /allowlist/
 );
 assert.equal(deleteCalls().length, 0);
+assert.equal(graphqlCalls().length, 0);
 assert.equal(store.branches["feature-y"], SHA_A);
 assert.equal(store.branches.main, SHA_B);
 console.log("delete branch guards PASS");
@@ -274,6 +311,54 @@ await assert.rejects(
 );
 deleteKeepsRef = false;
 console.log("delete branch verification PASS");
+
+// ---- ブランチ削除: 照合の後に先端が動いたら、動いた先端を消さず拒否する ----
+store.branches["feature-race"] = SHA_A;
+calls.length = 0;
+auditPuts.length = 0;
+moveHeadBeforeMutation = SHA_B;
+await assert.rejects(
+  () => toolDeleteBranch(envAudit, {
+    repo: "the9ball/.dotfiles", branch: "feature-race", expected_oid: SHA_A,
+  }, props),
+  /branch deletion failed/
+);
+assert.equal(store.branches["feature-race"], SHA_B);
+assert.equal(deleteCalls().length, 0);
+assert.equal(auditPuts.length, 0);
+console.log("delete branch head moved race PASS");
+
+// ---- ブランチ削除: 削除後の再確認が不正な 200 ({}) を返したら結果不明 ----
+store.branches["feature-badcheck"] = SHA_A;
+auditPuts.length = 0;
+mutationApplied = false;
+postDeleteRefBehavior = "empty200";
+await assert.rejects(
+  () => toolDeleteBranch(envAudit, {
+    repo: "the9ball/.dotfiles", branch: "feature-badcheck", expected_oid: SHA_A,
+  }, props),
+  /outcome is unknown/
+);
+postDeleteRefBehavior = null;
+mutationApplied = false;
+assert.equal(auditPuts.length, 0);
+console.log("delete branch malformed post-check PASS");
+
+// ---- ブランチ削除: 削除後の再確認で通信が切れたら結果不明 ----
+store.branches["feature-netfail"] = SHA_A;
+auditPuts.length = 0;
+mutationApplied = false;
+postDeleteRefBehavior = "throw";
+await assert.rejects(
+  () => toolDeleteBranch(envAudit, {
+    repo: "the9ball/.dotfiles", branch: "feature-netfail", expected_oid: SHA_A,
+  }, props),
+  /outcome is unknown/
+);
+postDeleteRefBehavior = null;
+mutationApplied = false;
+assert.equal(auditPuts.length, 0);
+console.log("delete branch post-check transport failure PASS");
 
 // ---- handleMcp の分岐: github_delete_branch が実際に削除へ届く ----
 store.branches["routed-branch"] = SHA_B;
