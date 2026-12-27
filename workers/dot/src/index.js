@@ -1,8 +1,8 @@
 // github-poster-mcp (dot): 投稿専用 MCP Worker
 // ChatGPT (Dot) のカスタム MCP コネクタから OAuth 2.1 で接続し、MCP tools/call
 // 経由で GitHub へのコメント投稿・本文更新・Ready / Draft 切り替え・
-// Issue クローズ・コメント編集・PR クローズ・ブランチ削除と、対応範囲の
-// 照会 (読み取り専用) を依頼する。
+// Issue クローズ・コメント編集・PR クローズ・ブランチ削除・ラベル付与 /
+// 取り外し・ラベル作成と、対応範囲の照会 (読み取り専用) を依頼する。
 // 認可サーバーはこの Worker 自身が
 // @cloudflare/workers-oauth-provider で担い、上流の本人確認は GitHub OAuth App で
 // 行う (許可ログインは env.ALLOWED_GITHUB_LOGINS のみ)。GitHub App の秘密鍵は
@@ -615,6 +615,221 @@ async function toolDeleteBranch(env, args, props) {
   return { repo, branch, deleted_oid: current, deleted: true };
 }
 
+// ---- ラベル付与・取り外し・ラベル作成 ----
+// muse Worker と同じ設計: ラベル付与は、付けるラベルがすべてリポジトリに
+// 存在することを付与前に照会で確かめ、存在しない名前があれば何も書き
+// 込まずに拒否する (GitHub の付与 API は存在しない名前を自動で作って
+// 付ける可能性があるため、API 側の拒否には頼らない)。既に付いている
+// ラベルは冪等として成功扱いにし、結果には対象の現在のラベル一覧を含める。
+// ラベル取り外しも、付いていないラベルでは何もせず changed: false を
+// 返す (冪等)。ラベル作成は、同名のラベルが既にある場合、属性 (色・
+// 説明) が同一なら冪等として成功扱いにし、属性が異なる場合は黙って
+// 上書きせず拒否する。いずれも応答で対象の同一性と結果を確認し、
+// 確認できない応答は結果不明として扱う (成功の監査ログも書かない)。
+// ラベル名の同一性は大文字小文字を区別しない (GitHub のラベル名は
+// 大文字小文字を区別せず一意)。
+// 事前状態のラベル一覧が不正な応答 (null や名前のない要素) は空とは
+// みなさず fail-closed とする。ラベル名の "." と ".." は
+// encodeURIComponent を素通りして URL のパス正規化で別の endpoint へ
+// 化けるため、名前として拒否する。
+function requireLabelName(value, name) {
+  if (typeof value !== "string" || value.length === 0 || value.length > 50 || value.trim().length === 0) {
+    throw new Error(`${name} must be a string of 1..50 chars`);
+  }
+  if (value === "." || value === "..") {
+    throw new Error(`${name} must not be "." or ".."`);
+  }
+}
+
+function requireLabelColor(value) {
+  if (typeof value !== "string" || !/^#?[0-9a-fA-F]{6}$/.test(value)) {
+    throw new Error("color must be a 6-digit hex string (a leading # is optional)");
+  }
+  return value.replace(/^#/, "").toLowerCase();
+}
+
+function sameLabelName(a, b) {
+  return typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
+}
+
+function labelNamesOf(labels) {
+  if (!Array.isArray(labels)) return null;
+  const names = [];
+  for (const l of labels) {
+    if (!l || typeof l.name !== "string") return null;
+    names.push(l.name);
+  }
+  return names;
+}
+
+// ラベルの説明を正規化する。GitHub は説明なしを null で返すため、null は
+// 空文字と等価として扱う。説明が欠落している・文字列でない場合は属性を
+// 確認できないため null を返し、呼び出し側で結果不明に倒す。
+function labelDescriptionOf(label) {
+  if (!label || typeof label !== "object") return null;
+  if (label.description === null) return "";
+  if (typeof label.description === "string") return label.description;
+  return null;
+}
+
+async function toolAddLabels(env, args, props) {
+  const { repo, number, task_id } = args || {};
+  requireAllowedRepo(env, repo);
+  requireNumber(number);
+  const labels = args && args.labels;
+  if (!Array.isArray(labels) || labels.length === 0 || labels.length > 100) {
+    throw new Error("labels must be an array of 1..100 label names");
+  }
+  for (const l of labels) requireLabelName(l, "labels entry");
+  // 大文字小文字違いの重複は 1 件にまとめる (GitHub では同じラベル)。
+  const requested = [];
+  const seen = new Set();
+  for (const l of labels) {
+    const key = l.toLowerCase();
+    if (!seen.has(key)) { seen.add(key); requested.push(l); }
+  }
+  const current = await githubRequest(env, "GET", `/repos/${repo}/issues/${number}`, undefined, "issue / pull request lookup");
+  if (!current || current.number !== number || typeof current.id !== "number") {
+    throw new Error("could not confirm the target issue / pull request");
+  }
+  const attached = labelNamesOf(current.labels);
+  if (!attached) {
+    // 事前状態のラベル一覧が不正な応答は空とみなさない (fail-closed)。
+    throw new Error("github label addition: the target lookup response did not include a valid label list; the label state is unknown, so check before retrying");
+  }
+  const toAdd = requested.filter((l) => !attached.some((n) => sameLabelName(n, l)));
+  if (toAdd.length === 0) {
+    // すべて付いているなら何もしない (冪等)。監査ログも書かない。
+    return { id: current.id, number, url: current.html_url, labels: attached, added: [], changed: false };
+  }
+  // 付与前の存在確認: 付けるラベルがすべてリポジトリに存在することを
+  // 照会で確かめる。1 件でも存在しなければ何も書き込まずに拒否する。
+  // 照会自体が失敗した場合 (404 以外のエラー・不正な応答・通信失敗) は
+  // getLabelOrNull が状態不明として投げるため、そのまま伝播して
+  // 書き込まない (監査ログも書かない)。
+  const missing = [];
+  for (const name of toAdd) {
+    if (!(await getLabelOrNull(env, repo, name))) missing.push(name);
+  }
+  if (missing.length > 0) {
+    throw new Error(`github label addition: label(s) ${missing.map((n) => JSON.stringify(n)).join(", ")} do not exist in the repository; refusing to add labels (nothing was written)`);
+  }
+  const data = await githubRequest(env, "POST", `/repos/${repo}/issues/${number}/labels`, { labels: requested }, "label addition");
+  // 応答の事後確認: 応答が対象のラベル一覧であり、要求したラベルが
+  // すべて含まれていることを確認してから成功とする。
+  const resultNames = labelNamesOf(data);
+  if (!resultNames || !requested.every((l) => resultNames.some((n) => sameLabelName(n, l)))) {
+    throw new Error("github label addition: the request was sent but the outcome is unknown (the response did not confirm the requested labels); it may already have been applied, so check before retrying");
+  }
+  const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "dot", tool: "github_add_labels", repo, number, issue_id: current.id, url: current.html_url, task_id: task_id || null, labels: resultNames, added: toAdd };
+  await writeAudit(env, audit, props, current.id);
+  return { id: current.id, number, url: current.html_url, labels: resultNames, added: toAdd, changed: true };
+}
+
+async function toolRemoveLabel(env, args, props) {
+  const { repo, number, label, task_id } = args || {};
+  requireAllowedRepo(env, repo);
+  requireNumber(number);
+  requireLabelName(label, "label");
+  const current = await githubRequest(env, "GET", `/repos/${repo}/issues/${number}`, undefined, "issue / pull request lookup");
+  if (!current || current.number !== number || typeof current.id !== "number") {
+    throw new Error("could not confirm the target issue / pull request");
+  }
+  const attached = labelNamesOf(current.labels);
+  if (!attached) {
+    // 事前状態のラベル一覧が不正な応答は空とみなさない (fail-closed)。
+    // 空と誤認すると、付いていないことへの成功 (changed: false) を偽る。
+    throw new Error("github label removal: the target lookup response did not include a valid label list; the label state is unknown, so check before retrying");
+  }
+  if (!attached.some((n) => sameLabelName(n, label))) {
+    // 付いていないなら何もしない (冪等)。監査ログも書かない。
+    return { id: current.id, number, url: current.html_url, labels: attached, changed: false };
+  }
+  const data = await githubRequest(env, "DELETE", `/repos/${repo}/issues/${number}/labels/${encodeURIComponent(label)}`, undefined, "label removal");
+  // 応答の事後確認: 応答が対象の残りラベル一覧であり、取り外した
+  // ラベルが含まれていないことを確認してから成功とする。
+  const resultNames = labelNamesOf(data);
+  if (!resultNames || resultNames.some((n) => sameLabelName(n, label))) {
+    throw new Error("github label removal: the request was sent but the outcome is unknown (the response did not confirm the removal); it may already have been applied, so check before retrying");
+  }
+  const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "dot", tool: "github_remove_label", repo, number, issue_id: current.id, url: current.html_url, task_id: task_id || null, label, labels: resultNames };
+  await writeAudit(env, audit, props, current.id);
+  return { id: current.id, number, url: current.html_url, labels: resultNames, changed: true };
+}
+
+// リポジトリのラベルを名前で取得する。ラベルがなければ null。
+// 「不在」と言えるのは 404 のときだけとする。200 の応答は、対象の
+// ラベルそのものであること (名前が大文字小文字を除いて一致し、ID を
+// 持ち、説明が文字列または null であること) を確認する。不正な応答や通信失敗は、ラベルの状態が
+// 分からないため結果不明として投げる (getRefShaOrNull と同じ規則)。
+async function getLabelOrNull(env, repo, name) {
+  const token = await getInstallationToken(env);
+  let res;
+  try {
+    res = await fetch(`https://api.github.com/repos/${repo}/labels/${encodeURIComponent(name)}`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp" },
+    });
+  } catch (e) {
+    throw new Error(`github label lookup: the request failed (${e.message}); the label state is unknown, so check before retrying`);
+  }
+  if (res.status === 404) return null;
+  let data;
+  try {
+    data = await res.json();
+  } catch (e) {
+    throw new Error("github label lookup: the response could not be read; the label state is unknown, so check before retrying");
+  }
+  if (!res.ok) throw new Error(`github label lookup failed: ${res.status} ${JSON.stringify(data).slice(0, 300)}`);
+  if (!data || typeof data.id !== "number" || !sameLabelName(data.name, name) || labelDescriptionOf(data) === null) {
+    throw new Error("github label lookup: the response did not confirm the requested label; the label state is unknown, so check before retrying");
+  }
+  return data;
+}
+
+async function toolCreateLabel(env, args, props) {
+  const { repo, name, task_id } = args || {};
+  requireAllowedRepo(env, repo);
+  requireLabelName(name, "name");
+  const color = requireLabelColor(args && args.color);
+  let description = "";
+  if (args && args.description !== undefined) {
+    if (typeof args.description !== "string" || args.description.length > 100) {
+      throw new Error("description must be a string of at most 100 chars");
+    }
+    description = args.description;
+  }
+  const existing = await getLabelOrNull(env, repo, name);
+  if (existing) {
+    const existingColor = typeof existing.color === "string" ? existing.color.replace(/^#/, "").toLowerCase() : "";
+    // getLabelOrNull が説明の型 (文字列または null) を確認済みのため、
+    // ここでは null を空文字へ正規化するだけでよい。
+    const existingDescription = labelDescriptionOf(existing);
+    if (existingColor === color && existingDescription === description) {
+      // 同名・同一属性なら何もしない (冪等)。監査ログも書かない。
+      return { id: existing.id, name: existing.name, color: existingColor, description: existingDescription, created: false };
+    }
+    throw new Error(`a label named "${name}" already exists with different attributes (color: ${existingColor || "(none)"}, description: ${JSON.stringify(existingDescription)}); refusing to overwrite it`);
+  }
+  const payload = { name, color };
+  if (description) payload.description = description;
+  const data = await githubRequest(env, "POST", `/repos/${repo}/labels`, payload, "label creation");
+  // 応答の事後確認: 応答が要求したラベルそのもの (名前・色・説明が一致)
+  // であることを確認してから成功とする。説明が欠落・不一致の応答は
+  // 確認できたとは言わず、結果不明として成功の監査ログも書かない。
+  const confirmedDescription = data !== null && typeof data === "object" ? labelDescriptionOf(data) : null;
+  const confirmed = data !== null && typeof data === "object"
+    && typeof data.id === "number"
+    && sameLabelName(data.name, name)
+    && typeof data.color === "string" && data.color.replace(/^#/, "").toLowerCase() === color
+    && confirmedDescription === description;
+  if (!confirmed) {
+    throw new Error("github label creation: the request was sent but the outcome is unknown (the response did not confirm the requested label); it may already have been created, so check before retrying");
+  }
+  const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "dot", tool: "github_create_label", repo, label_id: data.id, name: data.name, color, task_id: task_id || null };
+  await writeAudit(env, audit, props, data.id);
+  return { id: data.id, name: data.name, color, description: confirmedDescription, created: true };
+}
+
 // ---- 対応範囲の照会 (読み取り専用) ----
 // 経路選択の前に、対象リポジトリと操作へこの Worker が対応しているかを
 // 確認するためのツール。GitHub API は呼ばず、監査ログも書かない
@@ -739,6 +954,46 @@ const TOOLS = [{
     required: ["repo", "branch", "expected_oid"],
   },
 }, {
+  name: "github_add_labels",
+  description: "Add labels to a GitHub issue or pull request as this agent's GitHub App bot. repo must be in the Worker's allowlist. Every label name is checked against the repository's labels before anything is written: a name that does not exist in the repository is refused and is never created implicitly (the GitHub add-labels API itself may auto-create unknown names, so this tool does not rely on it to refuse). Labels already attached are idempotent: if every requested label is already attached, nothing changes and the result reports changed: false. The result includes the target's current label names.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      number: { type: "integer", description: "issue or PR number" },
+      labels: { type: "array", items: { type: "string" }, description: "label names to add (each must already exist in the repository)" },
+      task_id: { type: "string", description: "optional task identifier recorded in the audit log" },
+    },
+    required: ["repo", "number", "labels"],
+  },
+}, {
+  name: "github_remove_label",
+  description: "Remove one label from a GitHub issue or pull request as this agent's GitHub App bot. repo must be in the Worker's allowlist. If the label is not attached to the target, nothing changes and the result reports changed: false. The result includes the target's remaining label names.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      number: { type: "integer", description: "issue or PR number" },
+      label: { type: "string", description: "label name to remove" },
+      task_id: { type: "string", description: "optional task identifier recorded in the audit log" },
+    },
+    required: ["repo", "number", "label"],
+  },
+}, {
+  name: "github_create_label",
+  description: "Create a label in a GitHub repository as this agent's GitHub App bot. repo must be in the Worker's allowlist. color is a 6-digit hex string (a leading # is accepted and stripped). If a label with the same name already exists with the same color and description, nothing changes and the result reports created: false; if it exists with different attributes, the call is refused instead of overwriting it.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      name: { type: "string", description: "label name (1..50 chars)" },
+      color: { type: "string", description: "6-digit hex color (a leading # is optional)" },
+      description: { type: "string", description: "label description (optional, at most 100 chars)" },
+      task_id: { type: "string", description: "optional task identifier recorded in the audit log" },
+    },
+    required: ["repo", "name", "color"],
+  },
+}, {
   name: "github_get_capabilities",
   description: "Report what this Worker supports: the agent name, the repositories in the Worker's allowlist, and the names of the tools it exposes. Read-only: takes no arguments, calls no GitHub API, and writes nothing (no audit log). Use it before choosing a route to check that the target repository and operation are supported by this Worker.",
   inputSchema: {
@@ -756,7 +1011,7 @@ async function handleMcp(env, req, props) {
     return jsonRpcResult(msg.id, {
       protocolVersion: "2025-03-26",
       capabilities: { tools: {} },
-      serverInfo: { name: "github-poster-mcp", version: "0.2.2" },
+      serverInfo: { name: "github-poster-mcp", version: "0.2.3" },
     });
   }
   if (msg.method === "ping") return jsonRpcResult(msg.id, {});
@@ -774,6 +1029,9 @@ async function handleMcp(env, req, props) {
       else if (name === "github_update_comment") out = await toolUpdateComment(env, args, props);
       else if (name === "github_close_pull_request") out = await toolClosePullRequest(env, args, props);
       else if (name === "github_delete_branch") out = await toolDeleteBranch(env, args, props);
+      else if (name === "github_add_labels") out = await toolAddLabels(env, args, props);
+      else if (name === "github_remove_label") out = await toolRemoveLabel(env, args, props);
+      else if (name === "github_create_label") out = await toolCreateLabel(env, args, props);
       else if (name === "github_get_capabilities") out = toolGetCapabilities(env);
       else throw new Error(`unknown tool: ${name}`);
       return jsonRpcResult(msg.id, { content: [{ type: "text", text: JSON.stringify(out) }] });
@@ -823,7 +1081,7 @@ function consentPageHtml(details, handle) {
 <title>Authorize ${escapeHtml(details.clientName)}</title>
 <h1>Allow ${escapeHtml(details.clientName)} to act on GitHub as the dot agent?</h1>
 ${origin}
-<p>With this authorization, the app can, in allowlisted repositories only and under the dot agent identity: post comments on issues and pull requests, edit comments it posted itself, update issue and pull request titles and bodies, mark pull requests ready for review or convert them back to drafts, close issues, close pull requests without merging them, and delete branches (only after confirming the branch's current head).</p>
+<p>With this authorization, the app can, in allowlisted repositories only and under the dot agent identity: post comments on issues and pull requests, edit comments it posted itself, update issue and pull request titles and bodies, mark pull requests ready for review or convert them back to drafts, close issues, close pull requests without merging them, delete branches (only after confirming the branch's current head), add and remove labels on issues and pull requests, and create repository labels (an existing label is never overwritten).</p>
 <p>Access will be sent to <strong>${escapeHtml(details.redirectHost)}</strong>.</p>
 ${loopback}
 <p>You will be redirected to GitHub to sign in. Only allowlisted GitHub accounts can complete this authorization.</p>
