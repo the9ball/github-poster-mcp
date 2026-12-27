@@ -73,9 +73,11 @@ const baseOid = job.expected_base_oid.toLowerCase();
 if (commitOid === baseOid) fail("job.commit must differ from job.expected_base_oid");
 
 // ---- git オブジェクトの読み取り (シェルを介さず引数配列で実行する) ----
+// --no-replace-objects: 置換参照 (git replace) がある環境でも、指定した
+// OID のオブジェクトそのものを読む (置換先の内容を送らないため)。
 function git(args, opts = {}) {
   try {
-    return execFileSync("git", args, { cwd: dir, maxBuffer: 64 * 1024 * 1024, ...opts });
+    return execFileSync("git", ["--no-replace-objects", ...args], { cwd: dir, maxBuffer: 64 * 1024 * 1024, ...opts });
   } catch (e) {
     fail(`git ${args[0]} failed: ${(e.stderr || e.message || "").toString().trim()}`);
   }
@@ -204,7 +206,21 @@ if (!res.ok) {
   }
   fail(`poster MCP request failed: HTTP ${res.status}`);
 }
-const content = rpc && rpc.result && Array.isArray(rpc.result.content) ? rpc.result.content[0] : null;
-if (!content) fail(`unexpected MCP response: ${JSON.stringify(rpc).slice(0, 300)}`);
-if (rpc.result.isError) fail(`github_create_commit failed: ${content.text}`);
-console.log(`created: ${content.text}`);
+// 応答の形と中身を検証する。HTTP 成功でも、JSON-RPC の結果や tool の
+// 内容が欠けていたり、作成結果の形 (Worker が返す { oid, url, branch }
+// の JSON で、oid は 40 桁の 16 進文字列、branch は送信したブランチ) を
+// していなければ、作成されたかどうか分からない「結果不明」として扱い、
+// 成功扱いにはしない。isError の場合は従来どおり tool 側のエラーとして
+// 扱う (検証エラー等の確定した失敗)。
+const result = rpc && typeof rpc === "object" ? rpc.result : null;
+const content = result && Array.isArray(result.content) ? result.content[0] : null;
+if (!content || typeof content.text !== "string") {
+  fail("github_create_commit: the outcome is unknown (the MCP response did not include a tool result); the commit may already have been created, so check before retrying");
+}
+if (result.isError) fail(`github_create_commit failed: ${content.text}`);
+let created = null;
+try { created = JSON.parse(content.text); } catch { created = null; }
+if (!created || typeof created !== "object" || typeof created.oid !== "string" || !OID_RE.test(created.oid) || created.branch !== job.branch) {
+  fail("github_create_commit: the outcome is unknown (the tool result did not include a valid commit oid for this branch); the commit may already have been created, so check before retrying");
+}
+console.log(`created: ${created.oid}${typeof created.url === "string" ? ` ${created.url}` : ""}`);

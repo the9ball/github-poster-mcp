@@ -158,7 +158,7 @@ writeFileSync(join(dir, "a.txt"), "dirty working tree\n"); // コミット後に
 }
 
 // ---- 実送信 (スタブサーバ): 基点・内容がジョブの指定どおりに送られる ----
-async function startStub({ remoteSha, mcpStatus = 200 }) {
+async function startStub({ remoteSha, mcpStatus = 200, mcpMode = "ok" }) {
   const requests = [];
   const server = createServer((req, res) => {
     let body = "";
@@ -175,7 +175,24 @@ async function startStub({ remoteSha, mcpStatus = 200 }) {
           return;
         }
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify({ oid: "f".repeat(40) }) }] } }));
+        // 成功応答は Worker の返却形 ({ oid, url, branch } の JSON) を模す
+        if (mcpMode === "ok") {
+          let branch = null;
+          try { branch = JSON.parse(body).params.arguments.branch; } catch { branch = null; }
+          const created = { oid: "f".repeat(40), url: "https://example.invalid/commit/fff", branch };
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify(created) }] } }));
+        } else if (mcpMode === "no-content") {
+          // HTTP 成功だが tool の結果 (content) が欠けている応答
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }));
+        } else if (mcpMode === "bad-oid") {
+          // content はあるが、作成結果の OID の形式が不正な応答
+          const created = { oid: "not-an-oid", url: "https://example.invalid", branch: "feat-x" };
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify(created) }] } }));
+        } else if (mcpMode === "tool-error") {
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "some tool error" }], isError: true } }));
+        } else {
+          res.end("{}");
+        }
       } else {
         res.writeHead(404);
         res.end("{}");
@@ -237,6 +254,65 @@ function stubEnv(port) {
     server.close();
   }
   console.log("client unknown outcome PASS");
+}
+
+// ---- HTTP 成功でも、結果が欠けた応答は成功扱いにせず結果不明とする ----
+{
+  const { server, port } = await startStub({ remoteSha: base, mcpMode: "no-content" });
+  try {
+    const r = await runClientAsync(dir, { ...BASE_JOB, commit: child, expected_base_oid: base }, { env: stubEnv(port) });
+    assert.notEqual(r.status, 0);
+    assert.ok(r.stderr.includes("outcome is unknown"), r.stderr);
+    assert.ok(r.stderr.includes("check before retrying"), r.stderr);
+    assert.ok(!r.stdout.includes("created:"), r.stdout);
+  } finally {
+    server.close();
+  }
+  console.log("client missing result is unknown outcome PASS");
+}
+
+// ---- 作成結果の OID の形式が不正な応答も結果不明とする ----
+{
+  const { server, port } = await startStub({ remoteSha: base, mcpMode: "bad-oid" });
+  try {
+    const r = await runClientAsync(dir, { ...BASE_JOB, commit: child, expected_base_oid: base }, { env: stubEnv(port) });
+    assert.notEqual(r.status, 0);
+    assert.ok(r.stderr.includes("outcome is unknown"), r.stderr);
+    assert.ok(r.stderr.includes("check before retrying"), r.stderr);
+    assert.ok(!r.stdout.includes("created:"), r.stdout);
+  } finally {
+    server.close();
+  }
+  console.log("client malformed result is unknown outcome PASS");
+}
+
+// ---- isError の応答は従来どおり tool 側のエラーとして扱う (結果不明にしない) ----
+{
+  const { server, port } = await startStub({ remoteSha: base, mcpMode: "tool-error" });
+  try {
+    const r = await runClientAsync(dir, { ...BASE_JOB, commit: child, expected_base_oid: base }, { env: stubEnv(port) });
+    assert.notEqual(r.status, 0);
+    assert.ok(r.stderr.includes("github_create_commit failed: some tool error"), r.stderr);
+    assert.ok(!r.stderr.includes("outcome is unknown"), r.stderr);
+  } finally {
+    server.close();
+  }
+  console.log("client isError handling PASS");
+}
+
+// ---- 置換参照 (git replace) があっても、固定 OID の読み出しは置換前のオブジェクトで行う ----
+{
+  const d = makeRepo();
+  writeFileSync(join(d, "a.txt"), "base\n");
+  const b = commitAll(d, "base");
+  writeFileSync(join(d, "a.txt"), "v2\n");
+  const c = commitAll(d, "child");
+  git(d, "replace", c, b); // child を base で置換する参照を作る
+  const r = runClient(d, { ...BASE_JOB, commit: c, expected_base_oid: b });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.stdout.includes("add: a.txt"), r.stdout);
+  assert.ok(r.stdout.includes("dry-run: nothing was sent"));
+  console.log("client replace refs ignored PASS");
 }
 
 console.log("client-create-commit test PASS (all)");

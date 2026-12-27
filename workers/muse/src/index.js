@@ -89,17 +89,23 @@ async function getInstallationToken(env) {
 // 除外は「[bot] なら何でも」ではなく、author である App bot 本人の正確な
 // 同一性 (ログイン名と noreply メールアドレス) に限る。他の bot の関与を
 // 落とさないため、同一性は GitHub API で確定させる。
+// 認証方式はエンドポイントの契約に合わせる: GET /app は App JWT で取得
+// するが、GET /users は App JWT をサポート対象としていないため、
+// インストールトークンで取得する (JWT を使い回さない)。
 const BOT_CACHE = { identity: null };
 async function getBotIdentity(env) {
   if (BOT_CACHE.identity) return BOT_CACHE.identity;
   const jwt = await signJwt(env);
-  const headers = { Authorization: `Bearer ${jwt}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp" };
-  const appRes = await fetch("https://api.github.com/app", { headers });
+  const jwtHeaders = { Authorization: `Bearer ${jwt}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp" };
+  const appRes = await fetch("https://api.github.com/app", { headers: jwtHeaders });
   if (!appRes.ok) throw new Error(`app lookup failed: ${appRes.status}`);
   const app = await appRes.json();
   if (!app || typeof app.slug !== "string" || app.slug.length === 0) throw new Error("could not determine the app slug");
   const login = `${app.slug}[bot]`;
-  const userRes = await fetch(`https://api.github.com/users/${encodeURIComponent(login)}`, { headers });
+  const token = await getInstallationToken(env);
+  const userRes = await fetch(`https://api.github.com/users/${encodeURIComponent(login)}`, {
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp" },
+  });
   if (!userRes.ok) throw new Error(`bot user lookup failed: ${userRes.status}`);
   const user = await userRes.json();
   if (!user || typeof user.id !== "number") throw new Error("could not determine the bot user id");
@@ -434,7 +440,10 @@ async function toolCreateCommit(env, args) {
   };
   const data = await graphqlToGitHub(env, CREATE_COMMIT_MUTATION, variables, "commit creation");
   const commit = data && data.createCommitOnBranch && data.createCommitOnBranch.commit;
-  if (!commit || typeof commit.oid !== "string") throw new Error("github commit creation: the request was sent but the outcome is unknown (the response did not include a commit); it may already have been created, so check before retrying");
+  // 返却された OID がコミット OID の形式 (40 桁の 16 進文字列) であること
+  // まで検証する。欠落や形式不正の応答は、作成されたかどうか判断できない
+  // ため、結果不明として扱う (成功扱いにはしない)。
+  if (!commit || typeof commit.oid !== "string" || !/^[0-9a-fA-F]{40}$/.test(commit.oid)) throw new Error("github commit creation: the request was sent but the outcome is unknown (the response did not include a valid commit oid); it may already have been created, so check before retrying");
   const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "muse", tool: "github_create_commit", repo, branch, commit_oid: commit.oid, url: commit.url, task_id: decl.task_id, implemented_by: decl.implemented_by, involved_ais: decl.involved_ais, expected_head_oid };
   await writeAudit(env, audit, commit.oid);
   return { oid: commit.oid, url: commit.url, branch };

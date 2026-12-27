@@ -159,6 +159,20 @@ assert.equal(variables.input.message.body, [
 ].join("\n"));
 assert.deepEqual(variables.input.fileChanges, { additions: [{ path: "docs/a.md", contents: b64("# hi\n") }], deletions: [] });
 assert.equal(graphqlCalls()[0].opts.headers.Authorization, "Bearer test-token");
+// bot 同一性取得の認証契約: GET /app は App JWT で、GET /users は
+// インストールトークンで取得する (GET /users は App JWT を契約対象外と
+// しているため、JWT を使い回していないことをモックで検証する)。
+{
+  const appCall = calls.find((c) => c.url === "https://api.github.com/app" && (c.opts.method || "GET") === "GET");
+  const userCall = calls.find((c) => c.url.includes("/users/") && (c.opts.method || "GET") === "GET");
+  assert.ok(appCall, "GET /app was called");
+  assert.ok(userCall, "GET /users was called");
+  const appAuth = appCall.opts.headers.Authorization;
+  assert.ok(appAuth.startsWith("Bearer ") && appAuth.slice("Bearer ".length).split(".").length === 3 && appAuth !== "Bearer test-token",
+    "GET /app uses the App JWT");
+  assert.equal(userCall.opts.headers.Authorization, "Bearer test-token",
+    "GET /users uses the installation token, not the App JWT");
+}
 console.log("create commit PASS");
 
 // ---- コミット作成: 拒否系 (GraphQL へは投げない) ----
@@ -212,6 +226,14 @@ await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS), /outcome is unkno
 // data の欠落した応答も結果不明
 globalThis.fetch = async (url, opts = {}) => {
   if (url === "https://api.github.com/graphql") return jsonResponse(200, {});
+  return defaultFetch(url, opts);
+};
+await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS), /outcome is unknown.*check before retrying/);
+// commit が返っていても、OID の形式が不正なら成功扱いにせず結果不明とする
+globalThis.fetch = async (url, opts = {}) => {
+  if (url === "https://api.github.com/graphql") {
+    return jsonResponse(200, { data: { createCommitOnBranch: { commit: { oid: "not-a-valid-oid", url: "https://example.invalid" }, ref: { name: "feat-x" } } } });
+  }
   return defaultFetch(url, opts);
 };
 await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS), /outcome is unknown.*check before retrying/);
