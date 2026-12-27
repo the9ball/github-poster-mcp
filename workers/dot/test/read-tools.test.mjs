@@ -1,0 +1,336 @@
+import { generateKeyPairSync, createHash } from "node:crypto";
+import assert from "node:assert";
+
+// src/index.js からツール実装を取り出す
+// (export していないため handleMcp の直後までを評価)
+import { readFileSync } from "node:fs";
+const src = readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
+const start = src.indexOf("const TOKEN_CACHE");
+const end = src.indexOf("const McpApiHandler");
+assert.ok(start >= 0 && end > start, "extraction markers found");
+const code = src.slice(start, end) +
+  "\n;({ toolGetIssue, toolGetPullRequest, toolListIssueComments, toolGetPullRequestChecks, toolGetFileContents, toolGetBranch, handleMcp });";
+const { toolGetIssue, toolGetPullRequest, toolListIssueComments, toolGetPullRequestChecks, toolGetFileContents, toolGetBranch, handleMcp } = eval(code);
+
+// ---- テスト用 env と fetch スタブ ----
+const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const env = {
+  ALLOWED_REPOS: "the9ball/.dotfiles,the9ball/github-poster-mcp",
+  GITHUB_APP_ID: "6405974",
+  GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
+  GITHUB_INSTALLATION_ID: "67890",
+  AGENT_NAME: "dot",
+};
+const props = { login: "the9ball" };
+
+const SHA_MAIN = "a".repeat(40);
+const SHA_HEAD = "d".repeat(40);
+const SHA_BASE = "e".repeat(40);
+const SHA_OTHER = "b".repeat(40);
+const SHA_THIRD = "c".repeat(40);
+const SHA_FILE = "f".repeat(40);
+
+const sha256 = (s) => createHash("sha256").update(s).digest("hex");
+const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
+
+const ISSUE_7 = {
+  id: 700, number: 7, html_url: "https://github.com/the9ball/.dotfiles/issues/7",
+  title: "Bug report", body: "issue body text", state: "open", state_reason: null,
+  labels: [{ name: "bug" }, { name: "muse-watch" }],
+  assignees: [{ login: "the9ball" }], user: { login: "the9ball" }, comments: 2,
+  created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-02T00:00:00Z", closed_at: null,
+};
+const PR_11 = {
+  id: 1100, number: 11, html_url: "https://github.com/the9ball/.dotfiles/pull/11",
+  title: "Add feature", body: "pr body", state: "open", draft: true,
+  merged_at: null, mergeable: true, mergeable_state: "clean",
+  head: { ref: "feature", sha: SHA_HEAD }, base: { ref: "main", sha: SHA_BASE },
+  labels: [{ name: "enhancement" }], assignees: [], user: { login: "the9ball-dot-agent[bot]" },
+  additions: 10, deletions: 2, changed_files: 3,
+  created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-02T00:00:00Z", closed_at: null,
+};
+const PR_15 = { ...PR_11, id: 1500, number: 15, head: { ref: "broken-checks", sha: SHA_OTHER } };
+const PR_16 = { ...PR_11, id: 1600, number: 16, head: { ref: "broken-status", sha: SHA_THIRD } };
+
+const calls = [];
+function jsonResponse(status, obj) {
+  return { ok: status >= 200 && status < 300, status, json: async () => obj, text: async () => JSON.stringify(obj) };
+}
+globalThis.fetch = async (url, opts = {}) => {
+  const method = opts.method || "GET";
+  calls.push({ url, opts, method });
+  if (url.includes("/access_tokens")) {
+    return jsonResponse(201, { token: "test-token", expires_at: new Date(Date.now() + 3600e3).toISOString() });
+  }
+  const R = "https://api.github.com/repos/the9ball/.dotfiles";
+  if (url === `${R}/issues/7`) return jsonResponse(200, ISSUE_7);
+  if (url === `${R}/issues/9`) return jsonResponse(200, { ...ISSUE_7, id: 900, number: 9, pull_request: { url: `${R}/pulls/9` } });
+  if (url === `${R}/issues/13`) return jsonResponse(200, { ...ISSUE_7, number: 999 });
+  if (url === `${R}/pulls/11`) return jsonResponse(200, PR_11);
+  if (url === `${R}/pulls/15`) return jsonResponse(200, PR_15);
+  if (url === `${R}/pulls/16`) return jsonResponse(200, PR_16);
+  if (url.startsWith(`${R}/pulls/`)) return jsonResponse(404, { message: "Not Found" });
+  if (url.startsWith(`${R}/issues/7/comments`)) {
+    // API は direction=desc で新しい順に返す
+    return jsonResponse(200, [
+      { id: 102, html_url: "https://example.invalid/c102", user: { login: "muse" }, body: "second comment", created_at: "2026-01-02T00:00:00Z", updated_at: "2026-01-02T00:00:00Z" },
+      { id: 101, html_url: "https://example.invalid/c101", user: { login: "the9ball" }, body: "first comment", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" },
+    ]);
+  }
+  if (url.startsWith(`${R}/issues/12/comments`)) {
+    return jsonResponse(200, [
+      { id: 201, html_url: "https://example.invalid/c201", user: { login: "the9ball" }, body: "x".repeat(5000), created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" },
+    ]);
+  }
+  if (url.startsWith(`${R}/issues/14/comments`)) return jsonResponse(200, { message: "not a list" });
+  if (url.startsWith(`${R}/issues/`)) return jsonResponse(404, { message: "Not Found" });
+  if (url === `${R}/commits/${SHA_HEAD}/check-runs?per_page=100`) {
+    return jsonResponse(200, {
+      total_count: 2,
+      check_runs: [
+        { name: "ci", status: "completed", conclusion: "success" },
+        { name: "lint", status: "in_progress", conclusion: null },
+      ],
+    });
+  }
+  if (url === `${R}/commits/${SHA_OTHER}/check-runs?per_page=100`) return jsonResponse(200, { total_count: 0 });
+  if (url === `${R}/commits/${SHA_THIRD}/check-runs?per_page=100`) return jsonResponse(200, { total_count: 0, check_runs: [] });
+  if (url === `${R}/commits/${SHA_HEAD}/status`) {
+    return jsonResponse(200, { state: "success", sha: SHA_HEAD, statuses: [{ context: "ci/tests", state: "success" }] });
+  }
+  if (url === `${R}/commits/${SHA_THIRD}/status`) {
+    return jsonResponse(200, { state: "success", sha: SHA_OTHER, statuses: [] });
+  }
+  if (url.startsWith(`${R}/contents/docs/hello.txt`)) {
+    return jsonResponse(200, { type: "file", encoding: "base64", content: b64("hello world\n"), size: 12, sha: SHA_FILE, name: "hello.txt", path: "docs/hello.txt" });
+  }
+  if (url.startsWith(`${R}/contents/big.bin`)) {
+    return jsonResponse(200, { type: "file", encoding: "base64", content: "", size: 300000, sha: SHA_FILE, name: "big.bin", path: "big.bin" });
+  }
+  if (url.startsWith(`${R}/contents/bin.dat`)) {
+    const raw = Buffer.from([0x41, 0x00, 0x42]).toString("base64");
+    return jsonResponse(200, { type: "file", encoding: "base64", content: raw, size: 3, sha: SHA_FILE, name: "bin.dat", path: "bin.dat" });
+  }
+  if (url.startsWith(`${R}/contents/docs`) && !url.includes("hello")) {
+    return jsonResponse(200, [
+      { name: "hello.txt", path: "docs/hello.txt", type: "file" },
+      { name: "sub", path: "docs/sub", type: "dir" },
+    ]);
+  }
+  if (url.startsWith(`${R}/contents/link.txt`)) {
+    return jsonResponse(200, { type: "symlink", target: "docs/hello.txt", sha: SHA_FILE, name: "link.txt", path: "link.txt" });
+  }
+  if (url.startsWith(`${R}/contents/`)) return jsonResponse(404, { message: "Not Found" });
+  const refMatch = url.match(/^https:\/\/api\.github\.com\/repos\/the9ball\/\.dotfiles\/git\/ref\/heads\/(.+)$/);
+  if (refMatch) {
+    const branch = decodeURIComponent(refMatch[1]);
+    if (branch === "main") return jsonResponse(200, { ref: "refs/heads/main", object: { sha: SHA_MAIN, type: "commit" } });
+    return jsonResponse(404, { message: "Not Found" });
+  }
+  throw new Error(`unexpected fetch: ${method} ${url}`);
+};
+
+const auditPuts = [];
+const envAudit = { ...env, AUDIT: { put: async () => { auditPuts.push(1); } } };
+function resetCalls() { calls.length = 0; }
+
+// ---- get_issue: 正常系 ----
+resetCalls();
+const issue = await toolGetIssue(envAudit, { repo: "the9ball/.dotfiles", number: 7 }, props);
+assert.equal(issue.id, 700);
+assert.equal(issue.title, "Bug report");
+assert.equal(issue.body, "issue body text");
+assert.equal(issue.body_sha256, sha256("issue body text"));
+assert.equal(issue.state, "open");
+assert.deepEqual(issue.labels, ["bug", "muse-watch"]);
+assert.deepEqual(issue.assignees, ["the9ball"]);
+assert.equal(issue.author, "the9ball");
+assert.equal(issue.comments, 2);
+console.log("get issue PASS");
+
+// ---- get_issue: PR の番号は種別違いとして拒否する ----
+await assert.rejects(
+  () => toolGetIssue(env, { repo: "the9ball/.dotfiles", number: 9 }, props),
+  /target is a pull request; use github_get_pull_request/
+);
+console.log("get issue kind mismatch PASS");
+
+// ---- get_issue: 存在しない番号と不正な応答 ----
+await assert.rejects(
+  () => toolGetIssue(env, { repo: "the9ball/.dotfiles", number: 404 }, props),
+  /failed: 404/
+);
+await assert.rejects(
+  () => toolGetIssue(env, { repo: "the9ball/.dotfiles", number: 13 }, props),
+  /did not confirm the requested issue/
+);
+console.log("get issue not found / malformed PASS");
+
+// ---- get_pull_request: 正常系 ----
+const pr = await toolGetPullRequest(envAudit, { repo: "the9ball/.dotfiles", number: 11 }, props);
+assert.equal(pr.draft, true);
+assert.equal(pr.merged, false);
+assert.equal(pr.mergeable, true);
+assert.equal(pr.mergeable_state, "clean");
+assert.deepEqual(pr.head, { ref: "feature", sha: SHA_HEAD });
+assert.deepEqual(pr.base, { ref: "main", sha: SHA_BASE });
+assert.equal(pr.body_sha256, sha256("pr body"));
+assert.deepEqual(pr.labels, ["enhancement"]);
+console.log("get pull request PASS");
+
+// ---- get_pull_request: Issue の番号は pulls 側で 404 ----
+await assert.rejects(
+  () => toolGetPullRequest(env, { repo: "the9ball/.dotfiles", number: 7 }, props),
+  /failed: 404/
+);
+console.log("get pull request not a PR PASS");
+
+// ---- list_issue_comments: 直近を時系列順で返し、件数上限が効く ----
+resetCalls();
+const list = await toolListIssueComments(envAudit, { repo: "the9ball/.dotfiles", number: 7 }, props);
+assert.equal(list.count, 2);
+assert.equal(list.limit, 30);
+assert.deepEqual(list.comments.map((c) => c.id), [101, 102]);
+assert.equal(list.comments[0].body, "first comment");
+assert.equal(list.comments[0].body_truncated, false);
+assert.ok(calls[0].url.includes("direction=desc"), "fetch uses desc to get the most recent comments");
+const limited = await toolListIssueComments(env, { repo: "the9ball/.dotfiles", number: 7, limit: 5 }, props);
+assert.equal(limited.limit, 5);
+assert.ok(calls.some((c) => c.url.includes("per_page=5")), "limit is passed as per_page");
+console.log("list issue comments PASS");
+
+// ---- list_issue_comments: 長い本文は切り詰めて示す ----
+const longList = await toolListIssueComments(env, { repo: "the9ball/.dotfiles", number: 12 }, props);
+assert.equal(longList.comments[0].body.length, 4000);
+assert.equal(longList.comments[0].body_truncated, true);
+console.log("list issue comments truncation PASS");
+
+// ---- list_issue_comments: limit の検証と、配列でない応答 ----
+await assert.rejects(() => toolListIssueComments(env, { repo: "the9ball/.dotfiles", number: 7, limit: 0 }, props), /limit must be/);
+await assert.rejects(() => toolListIssueComments(env, { repo: "the9ball/.dotfiles", number: 7, limit: 101 }, props), /limit must be/);
+await assert.rejects(() => toolListIssueComments(env, { repo: "the9ball/.dotfiles", number: 7, limit: 1.5 }, props), /limit must be/);
+await assert.rejects(() => toolListIssueComments(env, { repo: "the9ball/.dotfiles", number: 14 }, props), /was not a list/);
+console.log("list issue comments validation PASS");
+
+// ---- get_pull_request_checks: 正常系 ----
+const checks = await toolGetPullRequestChecks(envAudit, { repo: "the9ball/.dotfiles", number: 11 }, props);
+assert.equal(checks.head_sha, SHA_HEAD);
+assert.equal(checks.state, "success");
+assert.deepEqual(checks.check_runs, [
+  { name: "ci", status: "completed", conclusion: "success" },
+  { name: "lint", status: "in_progress", conclusion: null },
+]);
+assert.deepEqual(checks.statuses, [{ context: "ci/tests", state: "success" }]);
+console.log("get pull request checks PASS");
+
+// ---- get_pull_request_checks: 不正な応答は拒否する ----
+await assert.rejects(
+  () => toolGetPullRequestChecks(env, { repo: "the9ball/.dotfiles", number: 15 }, props),
+  /did not include a check run list/
+);
+await assert.rejects(
+  () => toolGetPullRequestChecks(env, { repo: "the9ball/.dotfiles", number: 16 }, props),
+  /did not confirm the requested commit/
+);
+await assert.rejects(
+  () => toolGetPullRequestChecks(env, { repo: "the9ball/.dotfiles", number: 7 }, props),
+  /failed: 404/
+);
+console.log("get pull request checks malformed PASS");
+
+// ---- get_file_contents: 正常系 (ref 指定つき) ----
+resetCalls();
+const file = await toolGetFileContents(envAudit, { repo: "the9ball/.dotfiles", path: "docs/hello.txt", ref: "feature" }, props);
+assert.equal(file.type, "file");
+assert.equal(file.content, "hello world\n");
+assert.equal(file.size, 12);
+assert.equal(file.ref, "feature");
+assert.ok(calls[0].url.includes("ref=feature"), "ref is passed to the contents API");
+const fileDefaultRef = await toolGetFileContents(env, { repo: "the9ball/.dotfiles", path: "docs/hello.txt" }, props);
+assert.equal(fileDefaultRef.ref, null);
+assert.equal(fileDefaultRef.content, "hello world\n");
+console.log("get file contents PASS");
+
+// ---- get_file_contents: 上限超過とバイナリは内容を返さない ----
+const big = await toolGetFileContents(env, { repo: "the9ball/.dotfiles", path: "big.bin" }, props);
+assert.equal(big.content, null);
+assert.match(big.content_omitted_reason, /exceeds the 262144-byte limit/);
+assert.equal(big.size, 300000);
+const bin = await toolGetFileContents(env, { repo: "the9ball/.dotfiles", path: "bin.dat" }, props);
+assert.equal(bin.content, null);
+assert.equal(bin.binary, true);
+assert.match(bin.content_omitted_reason, /binary/);
+console.log("get file contents size / binary PASS");
+
+// ---- get_file_contents: ディレクトリとシンボリックリンク ----
+const dir = await toolGetFileContents(env, { repo: "the9ball/.dotfiles", path: "docs" }, props);
+assert.equal(dir.type, "dir");
+assert.deepEqual(dir.entries, [
+  { name: "hello.txt", path: "docs/hello.txt", type: "file" },
+  { name: "sub", path: "docs/sub", type: "dir" },
+]);
+const link = await toolGetFileContents(env, { repo: "the9ball/.dotfiles", path: "link.txt" }, props);
+assert.equal(link.type, "symlink");
+assert.equal(link.target, "docs/hello.txt");
+console.log("get file contents dir / symlink PASS");
+
+// ---- get_file_contents: 存在しないパスと不正なパス ----
+await assert.rejects(
+  () => toolGetFileContents(env, { repo: "the9ball/.dotfiles", path: "nope.txt" }, props),
+  /failed: 404/
+);
+await assert.rejects(() => toolGetFileContents(env, { repo: "the9ball/.dotfiles", path: "../secret" }, props), /repository-relative path/);
+await assert.rejects(() => toolGetFileContents(env, { repo: "the9ball/.dotfiles", path: "/abs/path" }, props), /repository-relative path/);
+await assert.rejects(() => toolGetFileContents(env, { repo: "the9ball/.dotfiles", path: "" }, props), /repository-relative path/);
+await assert.rejects(() => toolGetFileContents(env, { repo: "the9ball/.dotfiles", path: "docs/hello.txt", ref: "bad ref" }, props), /ref must be/);
+console.log("get file contents validation PASS");
+
+// ---- get_branch: 正常系と存在しないブランチ ----
+const branch = await toolGetBranch(envAudit, { repo: "the9ball/.dotfiles", branch: "main" }, props);
+assert.equal(branch.oid, SHA_MAIN);
+await assert.rejects(
+  () => toolGetBranch(env, { repo: "the9ball/.dotfiles", branch: "missing" }, props),
+  /branch not found: missing/
+);
+await assert.rejects(
+  () => toolGetBranch(env, { repo: "the9ball/.dotfiles", branch: "refs/heads/main" }, props),
+  /branch must be/
+);
+console.log("get branch PASS");
+
+// ---- allowlist: 全ツールで対象外リポジトリを拒否する ----
+await assert.rejects(() => toolGetIssue(env, { repo: "the9ball/sandbox", number: 7 }, props), /allowlist/);
+await assert.rejects(() => toolGetPullRequest(env, { repo: "the9ball/sandbox", number: 11 }, props), /allowlist/);
+await assert.rejects(() => toolListIssueComments(env, { repo: "the9ball/sandbox", number: 7 }, props), /allowlist/);
+await assert.rejects(() => toolGetPullRequestChecks(env, { repo: "the9ball/sandbox", number: 11 }, props), /allowlist/);
+await assert.rejects(() => toolGetFileContents(env, { repo: "the9ball/sandbox", path: "docs/hello.txt" }, props), /allowlist/);
+await assert.rejects(() => toolGetBranch(env, { repo: "the9ball/sandbox", branch: "main" }, props), /allowlist/);
+console.log("read tools allowlist PASS");
+
+// ---- 読み取り専用であること: 認証以外の呼び出しはすべて GET で、監査ログも書かない ----
+assert.ok(calls.length > 0);
+for (const c of calls) {
+  if (c.url.includes("/access_tokens")) continue;
+  assert.equal(c.method, "GET", `read tools must only GET: ${c.url}`);
+}
+assert.equal(auditPuts.length, 0);
+console.log("read tools are read-only (GET only, no audit) PASS");
+
+// ---- handleMcp の分岐: 読み取りツールが実際に届く ----
+resetCalls();
+const mcpReq = (msg) => ({ json: async () => msg });
+const routed = await handleMcp(env, mcpReq({
+  jsonrpc: "2.0", id: 1, method: "tools/call",
+  params: { name: "github_get_branch", arguments: { repo: "the9ball/.dotfiles", branch: "main" } },
+}), props);
+assert.equal(routed.result.isError, undefined);
+assert.equal(JSON.parse(routed.result.content[0].text).oid, SHA_MAIN);
+const routedIssue = await handleMcp(env, mcpReq({
+  jsonrpc: "2.0", id: 2, method: "tools/call",
+  params: { name: "github_get_issue", arguments: { repo: "the9ball/.dotfiles", number: 7 } },
+}), props);
+assert.equal(routedIssue.result.isError, undefined);
+assert.equal(JSON.parse(routedIssue.result.content[0].text).number, 7);
+console.log("handleMcp route PASS");
+
+console.log("read-tools test PASS (all)");

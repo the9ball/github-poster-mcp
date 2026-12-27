@@ -20,12 +20,13 @@
   ラベル付与・取り外し、ラベル作成、PR の base 変更 (現在の base との照合つき)、
   ブランチマージ (デフォルトブランチを取り込み先にせず、先端 OID の照合つき)、
   ブランチ先端の force 更新 (先端 OID の照合つき、デフォルトブランチを除く)
-  と、読み取り専用の対応範囲照会
-  (github_get_capabilities) のみで、PR のマージ・auto-merge は含まない。dot 用
+  と、読み取り専用ツール (Issue / PR の取得、コメント一覧、PR のチェック要約、
+  ファイル内容の取得、ブランチ先端の照会、対応範囲の照会
+  github_get_capabilities) のみで、PR のマージ・auto-merge は含まない。dot 用
   Worker のツールはコメント投稿、本文更新 (Issue / PR)、Ready / Draft 切り替え、
   Issue クローズ、コメント編集、PR クローズ、ブランチ削除、ラベル付与・取り外し、
   ラベル作成、PR の base 変更、ブランチマージ、ブランチ先端の force 更新と
-  対応範囲照会で、Issue / PR の作成系ツールは含まない (ラベル作成は
+  読み取り専用ツール (書き込み系と同じ 6 本) で、Issue / PR の作成系ツールは含まない (ラベル作成は
   運用ラベルの作成であり、リポジトリ設定の変更ではないため、書き込み系ツールと
   同様に両 Worker へ実装する)。照会が返すのは Worker の設定上の対応範囲 (allowlist と公開ツールの一覧)
   であり、操作の認可や GitHub App のインストール権限を付与・保証するものではない。
@@ -165,6 +166,28 @@
   返す (冪等。更新 API は呼ばず、監査ログも書かない)。更新後は ref を
   読み戻し、先端が new_oid と一致することを確認してから成功とし、
   確認できない場合は結果不明として扱う (成功の監査ログも書かない)。
+- 読み取り系ツール (github_get_issue / github_get_pull_request /
+  github_list_issue_comments / github_get_pull_request_checks /
+  github_get_file_contents / github_get_branch): PAT の完全代替に向けた
+  読み取り専用ツール群。両 Worker に実装する。書き込みは一切行わず、
+  GitHub API の呼び出しはすべて GET のみで、ALLOWED_REPOS の制限は
+  書き込み系と同様に適用する。監査ログは書かない
+  (github_get_capabilities と同じ扱いで、本文などの大きなデータも
+  ログへ残さない)。応答は対象そのものであること (番号・ID・SHA の一致)
+  を確認してから整形して返し、確認できない応答はエラーにする。
+  Issue 取得は、PR の番号が渡された場合は種別違いとして拒否する
+  (本文更新ツールの種別判定と同じ)。Issue / PR の取得結果には本文の
+  SHA-256 (body_sha256) を含め、本文更新ツールの照合にそのまま使える。
+  コメント一覧は直近 limit 件 (1〜100、既定 30) を時系列順で返し、
+  本文が 4000 文字を超えるコメントは切り詰めて body_truncated で示す。
+  チェック要約は PR の head コミットに対する check runs (名前・状態・
+  結論) と combined status (状態と個別ステータス) の要約のみで、
+  workflow run のログは含まない (後述の未決事項)。ファイル内容は
+  256 KiB (262144 バイト) を上限とし、上限超過とバイナリ (NUL バイトで
+  判定) は内容を返さずその旨を返す。ディレクトリはエントリ一覧、
+  シンボリックリンクとサブモジュールは参照先のメタデータを返す。
+  ブランチ先端の照会は、書き込み系ツールが前提条件に使う
+  expected_oid 等の取得に使う。
 - 監査ログ: 依頼元・repo・番号・コメント ID・task_id・時刻のメタデータのみ (本文なし)。
   AUDIT KV binding があれば永続化、なければ console ログ。
 
@@ -233,6 +256,14 @@ GITHUB_TOKEN も使える)。
 
 ## 未決・PoC の範囲外
 
+- CI の実行ログ (workflow run のログ) の取得: GitHub App への Actions
+  読み取り権限の追加が別途必要で、未追加 (所有者の判断事項として残る)。
+  チェック要約 (github_get_pull_request_checks) の読み取りにも、check runs には
+  App の Checks 読み取り権限が、combined status には Commit statuses
+  読み取り権限が別途必要で、どちらも現行の App 権限
+  (Contents / Issues / Pull requests / Workflows の読み書きと
+  Metadata の読み取り) には含まれていない。権限が不足する環境では
+  チェック要約はエラーになり、ほかの読み取り系ツールには影響しない。
 - 複数 App / 複数エージェント対応 (トークン→App の対応表化)。
 - レビュー提出 (Reviews API) ツール等の追加。
 - Dot 用 Worker への作成ツール (Issue / PR) の展開 (R2 対応後)。

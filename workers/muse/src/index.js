@@ -3,18 +3,21 @@
 // コメント投稿・Issue / PR 作成・bot 名義コミット・ブランチ作成・本文更新・
 // Ready / Draft 切り替え・Issue クローズ・コメント編集・PR クローズ・
 // ブランチ削除・ラベル付与 / 取り外し・ラベル作成・PR の base 変更・
-// ブランチマージ・ブランチ先端の force 更新と、対応範囲の照会
+// ブランチマージ・ブランチ先端の force 更新と、Issue / PR・コメント・
+// チェック結果・ファイル内容・ブランチ先端の照会と対応範囲の照会
 // (読み取り専用) を依頼する。
 // GitHub App の秘密鍵は Worker の secret にのみ置く。
 //
-// PoC スコープ: App 1 つ (Muse) / ツール 19 本 (github_post_comment,
+// PoC スコープ: App 1 つ (Muse) / ツール 25 本 (github_post_comment,
 // github_create_issue, github_create_pull_request, github_create_commit,
 // github_create_branch, github_update_issue_body,
 // github_update_pull_request_body, github_set_pull_request_draft,
 // github_close_issue, github_update_comment, github_close_pull_request,
 // github_delete_branch, github_add_labels, github_remove_label,
 // github_create_label, github_change_pull_request_base, github_merge_branch,
-// github_force_update_branch, github_get_capabilities) /
+// github_force_update_branch, github_get_issue, github_get_pull_request,
+// github_list_issue_comments, github_get_pull_request_checks,
+// github_get_file_contents, github_get_branch, github_get_capabilities) /
 // 対象リポジトリは env.ALLOWED_REPOS (カンマ区切り) の allowlist 制。
 // 作成系ツールは task_id と関与したすべての AI の申告を必須とし、
 // 本文末尾へ固定書式フッターを自動付与する (所有者判断: .dotfiles Issue #511)。
@@ -1464,6 +1467,268 @@ async function toolForceUpdateBranch(env, args) {
   return { repo, branch, previous_oid: current, oid: newOid, changed: true };
 }
 
+// ---- 読み取り系ツール ----
+// PAT の完全代替に向けた読み取り専用ツール群 (.dotfiles Issue #511)。
+// 書き込みは一切行わず、GitHub API の呼び出しはすべて GET のみ。
+// ALLOWED_REPOS の制限は書き込み系と同様に適用する。監査ログは書かない
+// (github_get_capabilities と同じ扱いで、本文などの大きなデータも
+// ログへ残さない)。応答は、対象そのものであること (番号・ID・SHA の
+// 一致) を確認してから整形して返し、確認できない応答はエラーにする
+// (誤った対象の情報を成功として返さないため)。
+// コメント本文の切り詰め上限と、ファイル内容の読み取り上限。
+const MAX_COMMENT_BODY_CHARS = 4000;
+const MAX_FILE_CONTENT_BYTES = 256 * 1024;
+
+function readAssigneeLogins(data, what) {
+  if (data.assignees === undefined) return [];
+  if (!Array.isArray(data.assignees)) {
+    throw new Error(`github ${what}: the response did not include a valid assignee list`);
+  }
+  const logins = [];
+  for (const a of data.assignees) {
+    if (!a || typeof a.login !== "string") {
+      throw new Error(`github ${what}: the response did not include a valid assignee list`);
+    }
+    logins.push(a.login);
+  }
+  return logins;
+}
+
+function readLabelNames(data, what) {
+  const names = labelNamesOf(data.labels);
+  if (!names) throw new Error(`github ${what}: the response did not include a valid label list`);
+  return names;
+}
+
+function readAuthorLogin(data) {
+  return data.user && typeof data.user.login === "string" ? data.user.login : null;
+}
+
+async function toolGetIssue(env, args) {
+  const { repo, number } = args || {};
+  requireAllowedRepo(env, repo);
+  if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
+  const data = await getFromGitHub(env, `/repos/${repo}/issues/${number}`, "issue lookup");
+  if (!data || typeof data !== "object" || data.number !== number || typeof data.id !== "number") {
+    throw new Error("github issue lookup: the response did not confirm the requested issue");
+  }
+  // 種別判定は本文更新ツールと揃える: PR の番号が渡された場合は、
+  // Issue として中身を返さず、PR 用ツールの利用を促して拒否する。
+  if (data.pull_request) throw new Error("the target is a pull request; use github_get_pull_request");
+  const body = typeof data.body === "string" ? data.body : "";
+  return {
+    id: data.id,
+    number: data.number,
+    url: data.html_url,
+    title: typeof data.title === "string" ? data.title : "",
+    body,
+    body_sha256: await sha256Hex(body),
+    state: data.state,
+    state_reason: data.state_reason || null,
+    labels: readLabelNames(data, "issue lookup"),
+    assignees: readAssigneeLogins(data, "issue lookup"),
+    author: readAuthorLogin(data),
+    comments: typeof data.comments === "number" ? data.comments : null,
+    created_at: data.created_at || null,
+    updated_at: data.updated_at || null,
+    closed_at: data.closed_at || null,
+  };
+}
+
+async function toolGetPullRequest(env, args) {
+  const { repo, number } = args || {};
+  requireAllowedRepo(env, repo);
+  if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
+  const data = await getFromGitHub(env, `/repos/${repo}/pulls/${number}`, "pull request lookup");
+  if (!data || typeof data !== "object" || data.number !== number || typeof data.id !== "number") {
+    throw new Error("github pull request lookup: the response did not confirm the requested pull request");
+  }
+  if (!data.head || typeof data.head.ref !== "string" || !isCommitOid(data.head.sha) ||
+      !data.base || typeof data.base.ref !== "string" || !isCommitOid(data.base.sha)) {
+    throw new Error("github pull request lookup: the response did not confirm the pull request's head and base");
+  }
+  const body = typeof data.body === "string" ? data.body : "";
+  return {
+    id: data.id,
+    number: data.number,
+    url: data.html_url,
+    title: typeof data.title === "string" ? data.title : "",
+    body,
+    body_sha256: await sha256Hex(body),
+    state: data.state,
+    draft: data.draft === true,
+    merged: !!data.merged_at,
+    merged_at: data.merged_at || null,
+    mergeable: typeof data.mergeable === "boolean" ? data.mergeable : null,
+    mergeable_state: typeof data.mergeable_state === "string" ? data.mergeable_state : null,
+    head: { ref: data.head.ref, sha: data.head.sha },
+    base: { ref: data.base.ref, sha: data.base.sha },
+    labels: readLabelNames(data, "pull request lookup"),
+    assignees: readAssigneeLogins(data, "pull request lookup"),
+    author: readAuthorLogin(data),
+    additions: typeof data.additions === "number" ? data.additions : null,
+    deletions: typeof data.deletions === "number" ? data.deletions : null,
+    changed_files: typeof data.changed_files === "number" ? data.changed_files : null,
+    created_at: data.created_at || null,
+    updated_at: data.updated_at || null,
+    closed_at: data.closed_at || null,
+  };
+}
+
+async function toolListIssueComments(env, args) {
+  const { repo, number } = args || {};
+  requireAllowedRepo(env, repo);
+  if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
+  const limit = args && args.limit !== undefined ? args.limit : 30;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+    throw new Error("limit must be an integer of 1..100");
+  }
+  // 取得は新しい順 (direction=desc) で直近 limit 件を取り、返却時は
+  // 会話の流れどおり時系列順 (古い順) へ並べ直す。本文が上限を超える
+  // コメントは切り詰め、切り詰めた旨 (body_truncated) を示す。
+  const data = await getFromGitHub(
+    env,
+    `/repos/${repo}/issues/${number}/comments?per_page=${limit}&sort=created&direction=desc`,
+    "comment list lookup"
+  );
+  if (!Array.isArray(data)) throw new Error("github comment list lookup: the response was not a list");
+  const comments = [];
+  for (const c of data) {
+    if (!c || typeof c.id !== "number") {
+      throw new Error("github comment list lookup: the response included an entry without a valid id");
+    }
+    const rawBody = typeof c.body === "string" ? c.body : "";
+    const truncated = rawBody.length > MAX_COMMENT_BODY_CHARS;
+    comments.push({
+      id: c.id,
+      url: c.html_url || null,
+      author: readAuthorLogin(c),
+      created_at: c.created_at || null,
+      updated_at: c.updated_at || null,
+      body: truncated ? rawBody.slice(0, MAX_COMMENT_BODY_CHARS) : rawBody,
+      body_truncated: truncated,
+    });
+  }
+  comments.reverse();
+  return { number, count: comments.length, limit, comments };
+}
+
+async function toolGetPullRequestChecks(env, args) {
+  const { repo, number } = args || {};
+  requireAllowedRepo(env, repo);
+  if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
+  const pr = await getFromGitHub(env, `/repos/${repo}/pulls/${number}`, "pull request lookup");
+  if (!pr || typeof pr !== "object" || pr.number !== number || !pr.head || !isCommitOid(pr.head.sha)) {
+    throw new Error("github pull request checks: the response did not confirm the pull request's head");
+  }
+  const headSha = pr.head.sha;
+  const runsData = await getFromGitHub(env, `/repos/${repo}/commits/${headSha}/check-runs?per_page=100`, "check runs lookup");
+  if (!runsData || !Array.isArray(runsData.check_runs)) {
+    throw new Error("github check runs lookup: the response did not include a check run list");
+  }
+  const checkRuns = runsData.check_runs.map((r) => {
+    if (!r || typeof r.name !== "string" || typeof r.status !== "string") {
+      throw new Error("github check runs lookup: the response included an invalid check run entry");
+    }
+    return { name: r.name, status: r.status, conclusion: typeof r.conclusion === "string" ? r.conclusion : null };
+  });
+  const statusData = await getFromGitHub(env, `/repos/${repo}/commits/${headSha}/status`, "combined status lookup");
+  if (!statusData || typeof statusData.sha !== "string" ||
+      statusData.sha.toLowerCase() !== headSha.toLowerCase() || !Array.isArray(statusData.statuses)) {
+    throw new Error("github combined status lookup: the response did not confirm the requested commit and its statuses");
+  }
+  const statuses = statusData.statuses.map((s) => {
+    if (!s || typeof s.context !== "string" || typeof s.state !== "string") {
+      throw new Error("github combined status lookup: the response included an invalid status entry");
+    }
+    return { context: s.context, state: s.state };
+  });
+  return {
+    number,
+    head_sha: headSha,
+    state: typeof statusData.state === "string" ? statusData.state : null,
+    check_runs: checkRuns,
+    statuses,
+  };
+}
+
+function requireRefName(value, name) {
+  if (typeof value !== "string" || value.length === 0 || value.length > 255 || /[\s\u0000-\u001f\u007f]/.test(value)) {
+    throw new Error(`${name} must be a string of 1..255 chars without whitespace or control characters`);
+  }
+}
+
+function base64ToBytes(content) {
+  const bin = atob(content.replace(/\s+/g, ""));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+async function toolGetFileContents(env, args) {
+  const { repo, path } = args || {};
+  requireAllowedRepo(env, repo);
+  requireRepoPath(path, "path");
+  let ref = null;
+  if (args && args.ref !== undefined) {
+    requireRefName(args.ref, "ref");
+    ref = args.ref;
+  }
+  // パスはセグメントごとにエンコードする (ブランチ名と同じ扱い)。
+  const encodedPath = path.split("/").map(encodeURIComponent).join("/");
+  const query = ref ? `?ref=${encodeURIComponent(ref)}` : "";
+  const data = await getFromGitHub(env, `/repos/${repo}/contents/${encodedPath}${query}`, "file contents lookup");
+  if (Array.isArray(data)) {
+    // ディレクトリ: ファイル内容ではなくエントリの一覧だけを返す。
+    const entries = data.map((e) => {
+      if (!e || typeof e.name !== "string" || typeof e.path !== "string" || typeof e.type !== "string") {
+        throw new Error("github file contents lookup: the response included an invalid directory entry");
+      }
+      return { name: e.name, path: e.path, type: e.type };
+    });
+    return { path, ref, type: "dir", entries };
+  }
+  if (!data || typeof data !== "object" || typeof data.type !== "string") {
+    throw new Error("github file contents lookup: the response did not confirm the requested path");
+  }
+  if (data.type === "symlink") {
+    return { path, ref, type: "symlink", target: typeof data.target === "string" ? data.target : null, sha: typeof data.sha === "string" ? data.sha : null };
+  }
+  if (data.type === "submodule") {
+    return { path, ref, type: "submodule", sha: typeof data.sha === "string" ? data.sha : null, submodule_git_url: typeof data.submodule_git_url === "string" ? data.submodule_git_url : null };
+  }
+  if (data.type !== "file") {
+    throw new Error(`github file contents lookup: unsupported entry type: ${data.type}`);
+  }
+  if (typeof data.size !== "number") {
+    throw new Error("github file contents lookup: the response did not include the file size");
+  }
+  const base = { path, ref, type: "file", size: data.size, sha: typeof data.sha === "string" ? data.sha : null };
+  if (data.size > MAX_FILE_CONTENT_BYTES) {
+    // 上限超過のファイルは内容を返さず、その旨だけを返す。
+    return { ...base, content: null, content_omitted_reason: `the file exceeds the ${MAX_FILE_CONTENT_BYTES}-byte limit for content reads` };
+  }
+  if (data.encoding !== "base64" || typeof data.content !== "string") {
+    // Contents API は大きなファイルで encoding: "none" と空の内容を返す。
+    return { ...base, content: null, content_omitted_reason: "the contents API did not return the file content (the file may be too large)" };
+  }
+  const bytes = base64ToBytes(data.content);
+  if (bytes.includes(0)) {
+    // NUL バイトを含む内容はバイナリとみなし、内容は返さない。
+    return { ...base, binary: true, content: null, content_omitted_reason: "the file appears to be binary" };
+  }
+  return { ...base, content: new TextDecoder().decode(bytes) };
+}
+
+async function toolGetBranch(env, args) {
+  const { repo, branch } = args || {};
+  requireAllowedRepo(env, repo);
+  requireBranchName(branch, "branch");
+  const sha = await getRefShaOrNull(env, repo, branch);
+  if (!sha) throw new Error(`branch not found: ${branch}`);
+  return { repo, branch, oid: sha };
+}
+
 // ---- 対応範囲の照会 (読み取り専用) ----
 // 経路選択の前に、対象リポジトリと操作へこの Worker が対応しているかを
 // 確認するためのツール。GitHub API は呼ばず、監査ログも書かない
@@ -1747,6 +2012,74 @@ const TOOLS = [{
     required: ["repo", "branch", "expected_oid", "new_oid"],
   },
 }, {
+  name: "github_get_issue",
+  description: "Read a GitHub issue: state, title, body, labels, assignees, author, and timestamps, as this agent's GitHub App bot. Read-only (GET only, no audit log). repo must be in the Worker's allowlist. The result includes body_sha256 (the lowercase SHA-256 hex of the body), which the body update tools require as their precondition. If the number belongs to a pull request, the call is refused; use github_get_pull_request instead.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      number: { type: "integer", description: "issue number" },
+    },
+    required: ["repo", "number"],
+  },
+}, {
+  name: "github_get_pull_request",
+  description: "Read a GitHub pull request: state, title, body, draft flag, head and base branches with their head OIDs, mergeable state, labels, assignees, author, and timestamps, as this agent's GitHub App bot. Read-only (GET only, no audit log). repo must be in the Worker's allowlist. The result includes body_sha256 (the lowercase SHA-256 hex of the body), which the body update tools require as their precondition. mergeable may be null while GitHub is still computing it.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      number: { type: "integer", description: "pull request number" },
+    },
+    required: ["repo", "number"],
+  },
+}, {
+  name: "github_list_issue_comments",
+  description: "List the most recent comments on a GitHub issue or pull request (the issue comments endpoint covers both), as this agent's GitHub App bot. Read-only (GET only, no audit log). repo must be in the Worker's allowlist. limit (1..100, default 30) caps how many of the most recent comments are fetched; the result returns them in chronological order (oldest first). A comment body longer than 4000 chars is truncated and marked with body_truncated: true.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      number: { type: "integer", description: "issue or PR number" },
+      limit: { type: "integer", description: "maximum number of recent comments to return (1..100, default 30)" },
+    },
+    required: ["repo", "number"],
+  },
+}, {
+  name: "github_get_pull_request_checks",
+  description: "Summarize the checks for a GitHub pull request's head commit, as this agent's GitHub App bot: the check runs (name, status, conclusion) and the combined commit status with its individual statuses (context, state). Read-only (GET only, no audit log). repo must be in the Worker's allowlist. This is a summary only: workflow run logs are not available through this tool (reading them would require the Actions permission on the GitHub App, which is not granted).",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      number: { type: "integer", description: "pull request number" },
+    },
+    required: ["repo", "number"],
+  },
+}, {
+  name: "github_get_file_contents",
+  description: "Read a file in a GitHub repository, as this agent's GitHub App bot. Read-only (GET only, no audit log). repo must be in the Worker's allowlist. ref (branch, tag, or commit OID) is optional and defaults to the repository's default branch. Files larger than 262144 bytes (256 KiB) are reported with their size and sha but no content. Binary files (detected by a NUL byte) are reported as binary with no content. A directory path returns its entry list instead of content; symlinks and submodules return their target metadata.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      path: { type: "string", description: "repository-relative path" },
+      ref: { type: "string", description: "branch, tag, or commit OID to read at (optional; defaults to the default branch)" },
+    },
+    required: ["repo", "path"],
+  },
+}, {
+  name: "github_get_branch",
+  description: "Read a branch's current head commit OID in a GitHub repository, as this agent's GitHub App bot. Read-only (GET only, no audit log). repo must be in the Worker's allowlist. Use it to obtain the expected_oid / expected_base_oid / expected_head_oid values that the branch and commit tools require as preconditions.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      branch: { type: "string", description: "branch name (unqualified)" },
+    },
+    required: ["repo", "branch"],
+  },
+}, {
   name: "github_get_capabilities",
   description: "Report what this Worker supports: the agent name, the repositories in the Worker's allowlist, and the names of the tools it exposes. Read-only: takes no arguments, calls no GitHub API, and writes nothing (no audit log). Use it before choosing a route to check that the target repository and operation are supported by this Worker.",
   inputSchema: {
@@ -1764,7 +2097,7 @@ async function handleMcp(env, req) {
     return jsonRpcResult(msg.id, {
       protocolVersion: "2025-03-26",
       capabilities: { tools: {} },
-      serverInfo: { name: "github-poster-mcp", version: "0.2.6" },
+      serverInfo: { name: "github-poster-mcp", version: "0.2.7" },
     });
   }
   if (msg.method === "ping") return jsonRpcResult(msg.id, {});
@@ -1792,6 +2125,12 @@ async function handleMcp(env, req) {
       else if (name === "github_change_pull_request_base") out = await toolChangePullRequestBase(env, args);
       else if (name === "github_merge_branch") out = await toolMergeBranch(env, args);
       else if (name === "github_force_update_branch") out = await toolForceUpdateBranch(env, args);
+      else if (name === "github_get_issue") out = await toolGetIssue(env, args);
+      else if (name === "github_get_pull_request") out = await toolGetPullRequest(env, args);
+      else if (name === "github_list_issue_comments") out = await toolListIssueComments(env, args);
+      else if (name === "github_get_pull_request_checks") out = await toolGetPullRequestChecks(env, args);
+      else if (name === "github_get_file_contents") out = await toolGetFileContents(env, args);
+      else if (name === "github_get_branch") out = await toolGetBranch(env, args);
       else if (name === "github_get_capabilities") out = toolGetCapabilities(env);
       else throw new Error(`unknown tool: ${name}`);
       return jsonRpcResult(msg.id, { content: [{ type: "text", text: JSON.stringify(out) }] });
