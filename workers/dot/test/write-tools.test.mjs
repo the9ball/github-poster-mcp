@@ -8,8 +8,8 @@ const start = src.indexOf("const TOKEN_CACHE");
 const end = src.indexOf("const McpApiHandler");
 assert.ok(start >= 0 && end > start, "extraction markers found");
 const code = src.slice(start, end) +
-  "\n;({ toolUpdateIssueBody, toolUpdatePullRequestBody, toolSetPullRequestDraft, toolCloseIssue, extractDeclarationFooter, sha256Hex, FOOTER_MARKER });";
-const { toolUpdateIssueBody, toolUpdatePullRequestBody, toolSetPullRequestDraft, toolCloseIssue, extractDeclarationFooter, sha256Hex, FOOTER_MARKER } =
+  "\n;({ toolUpdateIssueBody, toolUpdatePullRequestBody, toolSetPullRequestDraft, toolCloseIssue, extractDeclarationFooter, sha256Hex, FOOTER_MARKER, handleMcp });";
+const { toolUpdateIssueBody, toolUpdatePullRequestBody, toolSetPullRequestDraft, toolCloseIssue, extractDeclarationFooter, sha256Hex, FOOTER_MARKER, handleMcp } =
   eval(code);
 
 const sha256 = (s) => createHash("sha256").update(s, "utf8").digest("hex");
@@ -35,6 +35,10 @@ const FOOTER = [
   "Implemented by: Muse",
   "Involved AIs: Muse, Dot",
 ].join("\n");
+// 本文がフッターだけの場合の本文 (先頭からフッターが始まる形)
+const FOOTER_ONLY = FOOTER.replace(/^\n/, "");
+// 本文の途中でフッターの目印に触れ、末尾に本物のフッターがある本文
+const MENTION_BODY = `フッターの目印 ${FOOTER_MARKER} について議論する。\nこの行は自由に変更できる。\n` + FOOTER;
 
 const store = {
   issue42: { id: 111, number: 42, title: "old title", body: "hello\n" + FOOTER, html_url: "https://github.com/the9ball/.dotfiles/issues/42", user: { login: "the9ball-dot-agent[bot]" }, state: "open" },
@@ -42,6 +46,8 @@ const store = {
   pr7: { id: 222, number: 7, node_id: "PR_kwDO_test", draft: true, html_url: "https://github.com/the9ball/.dotfiles/pull/7" },
   issue55: { id: 333, number: 55, title: "to close", body: "b", html_url: "https://github.com/the9ball/.dotfiles/issues/55", user: { login: "the9ball-dot-agent[bot]" }, state: "open" },
   issue99: { id: 444, number: 99, title: "closed", body: "b", html_url: "https://github.com/the9ball/.dotfiles/issues/99", user: { login: "the9ball-dot-agent[bot]" }, state: "closed", state_reason: "completed" },
+  issue63: { id: 555, number: 63, title: "footer only", body: FOOTER_ONLY, html_url: "https://github.com/the9ball/.dotfiles/issues/63", user: { login: "the9ball-dot-agent[bot]" }, state: "open" },
+  issue64: { id: 666, number: 64, title: "discusses footer", body: MENTION_BODY, html_url: "https://github.com/the9ball/.dotfiles/issues/64", user: { login: "the9ball-dot-agent[bot]" }, state: "open" },
 };
 
 const calls = [];
@@ -71,7 +77,7 @@ globalThis.fetch = async (url, opts = {}) => {
   }
   const issueMatch = url.match(/\/repos\/the9ball\/\.dotfiles\/issues\/(\d+)$/);
   if (issueMatch) {
-    const key = { 42: "issue42", 7: "pr7issue", 55: "issue55", 99: "issue99" }[issueMatch[1]];
+    const key = { 42: "issue42", 7: "pr7issue", 55: "issue55", 99: "issue99", 63: "issue63", 64: "issue64" }[issueMatch[1]];
     if (!key) throw new Error(`unexpected issue number: ${issueMatch[1]}`);
     if (method === "GET") return jsonResponse(200, { ...store[key] });
     if (method === "PATCH") {
@@ -311,5 +317,113 @@ assert.equal(draftIdem.changed, false);
 assert.equal(graphqlCalls().length, 0);
 assert.equal(auditPuts.length, 0);
 console.log("set pull request draft unknown outcomes PASS");
+
+// ---- フッター認識は末尾の固定書式ブロックだけ (P3-1 / P3-2) ----
+// 本文の途中でマーカーに触れているだけではフッターとはみなさない
+assert.equal(
+  extractDeclarationFooter(`1行目\n目印 ${FOOTER_MARKER} の説明\n3行目\n4行目\n5行目\n6行目\n7行目`),
+  null
+);
+// 末尾に本物のフッターがある本文では、途中のマーカー言及に影響されない
+assert.equal(
+  extractDeclarationFooter(MENTION_BODY),
+  "---\n\n<!-- github-poster-mcp:footer -->\ntask_id: TASK-1\nImplemented by: Muse\nInvolved AIs: Muse, Dot"
+);
+// 本文がフッターだけの場合も、区切り線を含むブロック全体を認識する
+assert.equal(extractDeclarationFooter(FOOTER_ONLY), FOOTER_ONLY);
+// 途中の言及より後ろの文章は自由に変更できる (末尾フッターは保持)
+const mentionUpdated = await toolUpdateIssueBody(env, {
+  repo: "the9ball/.dotfiles", number: 64,
+  body: MENTION_BODY.replace("この行は自由に変更できる。", "この行を変更した。"),
+  expected_body_sha256: sha256(store.issue64.body),
+}, props);
+assert.equal(mentionUpdated.number, 64);
+assert.ok(store.issue64.body.includes("この行を変更した。"));
+// フッターだけの本文から区切り線だけを消す更新は拒否する
+await assert.rejects(
+  () => toolUpdateIssueBody(env, {
+    repo: "the9ball/.dotfiles", number: 63,
+    body: FOOTER_ONLY.replace(/^---\n/, ""),
+    expected_body_sha256: sha256(store.issue63.body),
+  }, props),
+  /declaration footer/
+);
+// フッターだけの本文をそのまま保持する更新は成立する
+const footerOnlyKept = await toolUpdateIssueBody(env, {
+  repo: "the9ball/.dotfiles", number: 63, body: FOOTER_ONLY,
+  expected_body_sha256: sha256(store.issue63.body),
+}, props);
+assert.equal(footerOnlyKept.number, 63);
+console.log("footer recognition strictness PASS");
+
+// ---- クローズと Ready / Draft の許可リスト検査、mutation の ID (P3-4) ----
+calls.length = 0;
+await assert.rejects(
+  () => toolCloseIssue(env, { repo: "the9ball/sandbox", number: 55 }, props),
+  /allowlist/
+);
+await assert.rejects(
+  () => toolSetPullRequestDraft(env, { repo: "the9ball/sandbox", number: 7, draft: false }, props),
+  /allowlist/
+);
+assert.equal(patchCalls().length, 0);
+assert.equal(graphqlCalls().length, 0);
+// mutation には GET で得た PR の node_id をそのまま送る
+store.pr7.draft = true;
+calls.length = 0;
+const readyForIdCheck = await toolSetPullRequestDraft(env, { repo: "the9ball/.dotfiles", number: 7, draft: false }, props);
+assert.equal(readyForIdCheck.changed, true);
+assert.equal(graphqlCalls().length, 1);
+assert.equal(JSON.parse(graphqlCalls()[0].opts.body).variables.id, store.pr7.node_id);
+console.log("close and draft allowlist and mutation id PASS");
+
+// ---- 応答確認の追加ケース: タイトル・番号・state_reason (P3-4) ----
+// 要求と違うタイトルが返ったら結果不明
+patchOverride = () => jsonResponse(200, { id: 111, number: 42, title: "tampered title", body: store.issue42.body, html_url: store.issue42.html_url, user: store.issue42.user, state: "open" });
+await assert.rejects(
+  () => toolUpdateIssueBody(env, { repo: "the9ball/.dotfiles", number: 42, title: "requested title", expected_title_sha256: sha256(store.issue42.title) }, props),
+  /outcome is unknown/
+);
+// 要求と違う番号が返っても結果不明
+patchOverride = (payload) => jsonResponse(200, { id: 111, number: 43, title: store.issue42.title, body: payload.body, html_url: store.issue42.html_url, user: store.issue42.user, state: "open" });
+await assert.rejects(
+  () => toolUpdateIssueBody(env, { repo: "the9ball/.dotfiles", number: 42, body: "v3 body\n" + FOOTER, expected_body_sha256: sha256(store.issue42.body) }, props),
+  /outcome is unknown/
+);
+patchOverride = null;
+// クローズで要求と違う state_reason が返ったら結果不明
+store.issue55.state = "open";
+patchOverride = () => jsonResponse(200, { id: 333, number: 55, title: "to close", body: "b", html_url: store.issue55.html_url, user: store.issue55.user, state: "closed", state_reason: "not_planned" });
+await assert.rejects(
+  () => toolCloseIssue(env, { repo: "the9ball/.dotfiles", number: 55 }, props),
+  /outcome is unknown/
+);
+patchOverride = null;
+console.log("response verification extra PASS");
+
+// ---- タイトルの前後の空白は送信前に取り除く (P3-5) ----
+calls.length = 0;
+const trimmedTitleResult = await toolUpdateIssueBody(env, {
+  repo: "the9ball/.dotfiles", number: 42, title: "  padded title  ",
+  expected_title_sha256: sha256(store.issue42.title),
+}, props);
+assert.equal(trimmedTitleResult.title, "padded title");
+assert.equal(JSON.parse(patchCalls()[0].opts.body).title, "padded title");
+assert.equal(store.issue42.title, "padded title");
+console.log("title trim PASS");
+
+// ---- handleMcp の分岐: github_close_issue が実際にクローズへ届く (P3-4) ----
+store.issue55.state = "open";
+const mcpReq = (msg) => ({ json: async () => msg });
+const routedClose = await handleMcp(env, mcpReq({
+  jsonrpc: "2.0", id: 99, method: "tools/call",
+  params: { name: "github_close_issue", arguments: { repo: "the9ball/.dotfiles", number: 55 } },
+}), props);
+assert.equal(routedClose.result.isError, undefined);
+const routedCloseOut = JSON.parse(routedClose.result.content[0].text);
+assert.equal(routedCloseOut.state, "closed");
+assert.equal(routedCloseOut.changed, true);
+assert.equal(store.issue55.state, "closed");
+console.log("handleMcp close issue route PASS");
 
 console.log("write-tools test PASS (all)");

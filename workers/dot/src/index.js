@@ -243,21 +243,25 @@ function requireSha256(value, name) {
   }
 }
 
-// 本文末尾の申告フッターブロック (区切り線から末尾まで) を取り出す。
-// フッターがない本文では null を返す (muse Worker と同一の規則)。
+// 本文末尾の申告フッターブロックを取り出す。フッターとして認識する
+// のは、作成ツールが付与する固定書式の末尾 6 行 (区切り線、空行、
+// マーカー、task_id / Implemented by / Involved AIs の各行) だけと
+// する。本文の途中でマーカーや区切り線に触れているだけではフッター
+// とはみなさず、本文がフッターだけの場合 (フッターが先頭にある
+// 場合) も末尾ブロックとして認識する (muse Worker と同一の規則)。
+// フッターがない本文では null を返す。
 function extractDeclarationFooter(body) {
   if (typeof body !== "string") return null;
-  const idx = body.indexOf(FOOTER_MARKER);
-  if (idx < 0) return null;
-  const sep = body.lastIndexOf("\n---", idx);
-  let start;
-  if (sep >= 0 && body.slice(sep, idx).trim() === "---") {
-    start = sep + 1;
-  } else {
-    const nl = body.lastIndexOf("\n", idx);
-    start = nl >= 0 ? nl + 1 : 0;
-  }
-  return body.slice(start).replace(/\s+$/, "");
+  const lines = body.replace(/\s+$/, "").split("\n");
+  if (lines.length < 6) return null;
+  const tail = lines.slice(-6);
+  if (tail[0] !== "---") return null;
+  if (tail[1] !== "") return null;
+  if (tail[2] !== FOOTER_MARKER) return null;
+  if (!tail[3].startsWith("task_id: ")) return null;
+  if (!tail[4].startsWith("Implemented by: ")) return null;
+  if (!tail[5].startsWith("Involved AIs: ")) return null;
+  return tail.join("\n");
 }
 
 async function toolUpdateBody(env, args, props, kind) {
@@ -295,8 +299,12 @@ async function toolUpdateBody(env, args, props, kind) {
       throw new Error("the AI declaration footer in the current body must be preserved exactly; refusing to update");
     }
   }
+  // タイトルは送信前に前後の空白を取り除く。GitHub が空白を除いて
+  // 保存した場合、応答照合が一致せず、成功していても結果不明に
+  // なってしまうため (muse Worker と同じ扱い)。
+  const newTitle = hasTitle ? title.trim() : undefined;
   const payload = {};
-  if (hasTitle) payload.title = title;
+  if (hasTitle) payload.title = newTitle;
   if (hasBody) payload.body = body;
   const data = await githubRequest(env, "PATCH", `/repos/${repo}/issues/${number}`, payload, "body update");
   // PATCH 応答の事後確認 (muse Worker と同様): 応答が対象そのものを返し、
@@ -305,7 +313,7 @@ async function toolUpdateBody(env, args, props, kind) {
   // として返し、成功の監査ログも書かない。
   const confirmed = data !== null && typeof data === "object"
     && data.id === current.id && data.number === number
-    && (!hasTitle || data.title === title)
+    && (!hasTitle || data.title === newTitle)
     && (!hasBody || data.body === body);
   if (!confirmed) {
     throw new Error("github body update: the request was sent but the outcome is unknown (the response did not confirm the requested update); it may already have been applied, so check before retrying");
@@ -412,7 +420,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_update_issue_body",
-  description: "Update the title and/or body of a GitHub issue as this agent's GitHub App bot. repo must be in the Worker's allowlist. Precondition checks are mandatory: when body is given, expected_body_sha256 must be the lowercase SHA-256 hex of the current body; when title is given, expected_title_sha256 must be the lowercase SHA-256 hex of the current title. The update is refused when a hash does not match. If the current body carries the creation-time AI declaration footer, the new body must preserve that footer exactly; removing or altering it is refused. The target must be an issue (use github_update_pull_request_body for pull requests).",
+  description: "Update the title and/or body of a GitHub issue as this agent's GitHub App bot. repo must be in the Worker's allowlist. Precondition checks are mandatory: when body is given, expected_body_sha256 must be the lowercase SHA-256 hex of the current body; when title is given, expected_title_sha256 must be the lowercase SHA-256 hex of the current title. The update is refused when a hash does not match. If the current body carries the creation-time AI declaration footer, the new body must preserve that footer exactly; removing or altering it is refused. The target must be an issue (use github_update_pull_request_body for pull requests). The body cannot be set to an empty string; clearing the body is not supported.",
   inputSchema: {
     type: "object",
     properties: {
@@ -428,7 +436,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_update_pull_request_body",
-  description: "Update the title and/or body of a GitHub pull request as this agent's GitHub App bot. repo must be in the Worker's allowlist. Precondition checks are mandatory: when body is given, expected_body_sha256 must be the lowercase SHA-256 hex of the current body; when title is given, expected_title_sha256 must be the lowercase SHA-256 hex of the current title. The update is refused when a hash does not match. If the current body carries the creation-time AI declaration footer, the new body must preserve that footer exactly; removing or altering it is refused. The target must be a pull request (use github_update_issue_body for issues).",
+  description: "Update the title and/or body of a GitHub pull request as this agent's GitHub App bot. repo must be in the Worker's allowlist. Precondition checks are mandatory: when body is given, expected_body_sha256 must be the lowercase SHA-256 hex of the current body; when title is given, expected_title_sha256 must be the lowercase SHA-256 hex of the current title. The update is refused when a hash does not match. If the current body carries the creation-time AI declaration footer, the new body must preserve that footer exactly; removing or altering it is refused. The target must be a pull request (use github_update_issue_body for issues). The body cannot be set to an empty string; clearing the body is not supported.",
   inputSchema: {
     type: "object",
     properties: {
@@ -548,8 +556,9 @@ function consentPageHtml(details, handle) {
   return `<!doctype html>
 <meta charset="utf-8">
 <title>Authorize ${escapeHtml(details.clientName)}</title>
-<h1>Allow ${escapeHtml(details.clientName)} to post GitHub comments as the dot agent?</h1>
+<h1>Allow ${escapeHtml(details.clientName)} to act on GitHub as the dot agent?</h1>
 ${origin}
+<p>With this authorization, the app can, in allowlisted repositories only and under the dot agent identity: post comments on issues and pull requests, update issue and pull request titles and bodies, mark pull requests ready for review or convert them back to drafts, and close issues.</p>
 <p>Access will be sent to <strong>${escapeHtml(details.redirectHost)}</strong>.</p>
 ${loopback}
 <p>You will be redirected to GitHub to sign in. Only allowlisted GitHub accounts can complete this authorization.</p>

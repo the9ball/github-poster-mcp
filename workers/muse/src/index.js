@@ -554,8 +554,8 @@ async function toolCreateBranch(env, args) {
 // - 本文を変える場合は現在の本文の SHA-256 (expected_body_sha256)、
 //   タイトルを変える場合は現在のタイトルの SHA-256
 //   (expected_title_sha256) を渡し、一致しなければ更新しない。
-// - 現在の本文に作成時の申告フッター (FOOTER_MARKER を含む末尾ブロック)
-//   がある場合、新しい本文にも同一のフッターがそのまま残っていなければ
+// - 現在の本文に作成時の申告フッター (末尾の固定書式ブロック) が
+//   ある場合、新しい本文にも同一のフッターがそのまま残っていなければ
 //   拒否する (フッターの削除・改変はできない)。
 async function sha256Hex(text) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
@@ -568,21 +568,27 @@ function requireSha256(value, name) {
   }
 }
 
-// 本文末尾の申告フッターブロック (区切り線から末尾まで) を取り出す。
+// 本文末尾の申告フッターブロックを取り出す。フッターとして認識する
+// のは、作成ツールが buildFooter で付与する固定書式の末尾 6 行
+// (区切り線、空行、マーカー、task_id / Implemented by / Involved AIs
+// の各行) だけとする。本文の途中でマーカーや区切り線に触れている
+// だけではフッターとはみなさないため、フッターの仕様を議論する
+// 本文でも末尾ブロック以外は変更できる。逆に、本文がフッターだけ
+// の場合 (フッターが先頭にある場合) も末尾ブロックとして認識し、
+// 区切り線だけを消すような更新も防ぐ。
 // フッターがない本文では null を返す。
 function extractDeclarationFooter(body) {
   if (typeof body !== "string") return null;
-  const idx = body.indexOf(FOOTER_MARKER);
-  if (idx < 0) return null;
-  const sep = body.lastIndexOf("\n---", idx);
-  let start;
-  if (sep >= 0 && body.slice(sep, idx).trim() === "---") {
-    start = sep + 1; // 区切り線の行頭
-  } else {
-    const nl = body.lastIndexOf("\n", idx);
-    start = nl >= 0 ? nl + 1 : 0; // マーカー行の行頭
-  }
-  return body.slice(start).replace(/\s+$/, "");
+  const lines = body.replace(/\s+$/, "").split("\n");
+  if (lines.length < 6) return null;
+  const tail = lines.slice(-6);
+  if (tail[0] !== "---") return null;
+  if (tail[1] !== "") return null;
+  if (tail[2] !== FOOTER_MARKER) return null;
+  if (!tail[3].startsWith("task_id: ")) return null;
+  if (!tail[4].startsWith("Implemented by: ")) return null;
+  if (!tail[5].startsWith("Involved AIs: ")) return null;
+  return tail.join("\n");
 }
 
 async function toolUpdateBody(env, args, kind) {
@@ -618,8 +624,12 @@ async function toolUpdateBody(env, args, kind) {
       throw new Error("the AI declaration footer in the current body must be preserved exactly; refusing to update");
     }
   }
+  // タイトルは送信前に前後の空白を取り除く。GitHub が空白を除いて
+  // 保存した場合、応答照合が一致せず、成功していても結果不明に
+  // なってしまうため。
+  const newTitle = hasTitle ? title.trim() : undefined;
   const payload = {};
-  if (hasTitle) payload.title = title;
+  if (hasTitle) payload.title = newTitle;
   if (hasBody) payload.body = body;
   const data = await patchToGitHub(env, `/repos/${repo}/issues/${number}`, payload, "body update");
   // PATCH 応答の事後確認: 応答が対象そのものを返し、要求したタイトル・
@@ -628,7 +638,7 @@ async function toolUpdateBody(env, args, kind) {
   // 非オブジェクトは結果不明として返し、成功の監査ログも書かない。
   const confirmed = data !== null && typeof data === "object"
     && data.id === current.id && data.number === number
-    && (!hasTitle || data.title === title)
+    && (!hasTitle || data.title === newTitle)
     && (!hasBody || data.body === body);
   if (!confirmed) {
     throw new Error("github body update: the request was sent but the outcome is unknown (the response did not confirm the requested update); it may already have been applied, so check before retrying");
@@ -814,7 +824,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_update_issue_body",
-  description: "Update the title and/or body of a GitHub issue as this agent's GitHub App bot. repo must be in the Worker's allowlist. Precondition checks are mandatory: when body is given, expected_body_sha256 must be the lowercase SHA-256 hex of the current body; when title is given, expected_title_sha256 must be the lowercase SHA-256 hex of the current title. The update is refused when a hash does not match. If the current body carries the creation-time AI declaration footer, the new body must preserve that footer exactly; removing or altering it is refused. The target must be an issue (use github_update_pull_request_body for pull requests).",
+  description: "Update the title and/or body of a GitHub issue as this agent's GitHub App bot. repo must be in the Worker's allowlist. Precondition checks are mandatory: when body is given, expected_body_sha256 must be the lowercase SHA-256 hex of the current body; when title is given, expected_title_sha256 must be the lowercase SHA-256 hex of the current title. The update is refused when a hash does not match. If the current body carries the creation-time AI declaration footer, the new body must preserve that footer exactly; removing or altering it is refused. The target must be an issue (use github_update_pull_request_body for pull requests). The body cannot be set to an empty string; clearing the body is not supported.",
   inputSchema: {
     type: "object",
     properties: {
@@ -830,7 +840,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_update_pull_request_body",
-  description: "Update the title and/or body of a GitHub pull request as this agent's GitHub App bot. repo must be in the Worker's allowlist. Precondition checks are mandatory: when body is given, expected_body_sha256 must be the lowercase SHA-256 hex of the current body; when title is given, expected_title_sha256 must be the lowercase SHA-256 hex of the current title. The update is refused when a hash does not match. If the current body carries the creation-time AI declaration footer, the new body must preserve that footer exactly; removing or altering it is refused. The target must be a pull request (use github_update_issue_body for issues).",
+  description: "Update the title and/or body of a GitHub pull request as this agent's GitHub App bot. repo must be in the Worker's allowlist. Precondition checks are mandatory: when body is given, expected_body_sha256 must be the lowercase SHA-256 hex of the current body; when title is given, expected_title_sha256 must be the lowercase SHA-256 hex of the current title. The update is refused when a hash does not match. If the current body carries the creation-time AI declaration footer, the new body must preserve that footer exactly; removing or altering it is refused. The target must be a pull request (use github_update_issue_body for issues). The body cannot be set to an empty string; clearing the body is not supported.",
   inputSchema: {
     type: "object",
     properties: {
