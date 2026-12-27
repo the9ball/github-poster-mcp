@@ -65,6 +65,14 @@ for (const k of ["repo", "branch", "commit", "expected_base_oid", "message_headl
   if (!job[k]) fail(`job.${k} is required`);
 }
 if (!Array.isArray(job.involved_ais) || job.involved_ais.length === 0) fail("job.involved_ais must be a non-empty array");
+// ブランチ名の検証は Worker 側 (requireBranchName) と揃える。空セグメントと
+// "." / ".." セグメントは受け付けない。".." はパーセントエンコードでは
+// 変化しないため、そのまま URL に埋めると正規化で上の階層へ移動し、
+// ブランチ以外の参照や許可リスト外のリポジトリを見てしまう。
+if (typeof job.branch !== "string" || job.branch.length > 255 || /\s/.test(job.branch) || job.branch.startsWith("refs/") ||
+    job.branch.split("/").some((seg) => seg === "" || seg === "." || seg === "..")) {
+  fail("job.branch must be an unqualified branch name without whitespace (1..255 chars)");
+}
 const OID_RE = /^[0-9a-fA-F]{40}$/;
 if (!OID_RE.test(job.commit)) fail("job.commit must be a 40-char hex commit OID");
 if (!OID_RE.test(job.expected_base_oid)) fail("job.expected_base_oid must be a 40-char hex commit OID");

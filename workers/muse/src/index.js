@@ -144,7 +144,12 @@ function requireBranchName(value, name) {
   // 完全修飾名 (refs/heads/... 等) は受け付けない。GraphQL は修飾名も受理する
   // ため、素のブランチ名だけに限らないと、デフォルトブランチ等の照合を
   // 別表記で抜けられてしまう。
-  if (typeof value !== "string" || value.length === 0 || value.length > 255 || /\s/.test(value) || value.startsWith("refs/")) {
+  // 空セグメントと "." / ".." セグメントも受け付けない。".." は URL の
+  // パーセントエンコードでは変化しないため、そのまま URL に埋めると
+  // 正規化で上の階層へ移動し、タグ等のブランチ以外の参照や、許可リスト
+  // (ALLOWED_REPOS) 外のリポジトリを参照できてしまう。
+  if (typeof value !== "string" || value.length === 0 || value.length > 255 || /\s/.test(value) || value.startsWith("refs/") ||
+      value.split("/").some((seg) => seg === "" || seg === "." || seg === "..")) {
     throw new Error(`${name} must be an unqualified branch name without whitespace (1..255 chars)`);
   }
 }

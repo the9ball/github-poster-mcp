@@ -105,6 +105,19 @@ writeFileSync(join(dir, "a.txt"), "dirty working tree\n"); // コミット後に
   console.log("client base mismatch PASS");
 }
 
+// ---- ".." 等のセグメントを含むブランチ名は送信前に止まる ----
+// (".." はエンコードで変化せず、URL の正規化でブランチ以外の参照や
+// 許可リスト外のリポジトリへ抜けられるため、Worker 側と揃えて拒否する)
+{
+  const r = runClient(dir, { ...BASE_JOB, branch: "../tags/v1", commit: child, expected_base_oid: base });
+  assert.notEqual(r.status, 0);
+  assert.ok(r.stderr.includes("unqualified branch name"), r.stderr);
+  const r2 = runClient(dir, { ...BASE_JOB, branch: "a//b", commit: child, expected_base_oid: base });
+  assert.notEqual(r2.status, 0);
+  assert.ok(r2.stderr.includes("unqualified branch name"), r2.stderr);
+  console.log("client branch name rejection PASS");
+}
+
 // ---- マージコミット (親が 2 つ) は対象外 ----
 {
   const d = makeRepo();

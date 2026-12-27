@@ -187,6 +187,9 @@ await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, branch: "main
 // 完全修飾名の別表記でデフォルトブランチ照合を抜けることはできない
 await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, branch: "refs/heads/main" }), /unqualified branch name/);
 await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, branch: "refs/heads/feat-x" }), /unqualified branch name/);
+// ".." セグメントを含む名前も、URL の正規化で階層を抜けられるため拒否する
+await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, branch: "a/../b" }), /unqualified branch name/);
+await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, branch: "../main" }), /unqualified branch name/);
 await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, message_body: "x\n\nCo-Authored-By: Someone <s@o.me>" }), /must not contain Co-Authored-By/);
 await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, message_headline: "co-authored-by: Someone <s@o.me>" }), /must not contain Co-Authored-By/);
 await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, implemented_by: "Muse", involved_ais: ["Muse"] }), /'Name <email>' form/);
@@ -305,6 +308,9 @@ const refPost = calls.find((c) => c.url.endsWith("/git/refs"));
 assert.deepEqual(JSON.parse(refPost.opts.body), { ref: "refs/heads/new-branch", sha: HEAD });
 const br2 = await toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "oid-branch", from_ref: HEAD, task_id: "TASK-1" });
 assert.equal(br2.sha, HEAD);
+// ".." を含むがセグメント自体は ".." でない名前 (a..b) は従来どおり通る
+const brDots = await toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "a..b/c", from_ref: HEAD, task_id: "TASK-1" });
+assert.equal(brDots.branch, "a..b/c");
 console.log("create branch PASS");
 
 // ---- ブランチ名の URL エンコード: # や % を含む名前はエンコードして引く ----
@@ -329,5 +335,17 @@ await assert.rejects(() => toolCreateBranch(env, { repo: "the9ball/.dotfiles", b
 await assert.rejects(() => toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "refs/heads/main", from_ref: HEAD, task_id: "T" }), /unqualified branch name/);
 assert.equal(calls.filter((c) => c.url.endsWith("/git/refs")).length, 0, "no refs POST on rejection");
 console.log("create branch rejection PASS");
+
+// ---- ".." 等のセグメントを含む名前は、GitHub へ何も送らず拒否する ----
+// (".." はエンコードで変化せず、URL の正規化でタグ参照や許可リスト外の
+// リポジトリへ抜けられるため、入力検証で塞ぐ)
+calls.length = 0;
+await assert.rejects(() => toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "x", from_ref: "../tags/v1", task_id: "T" }), /unqualified branch name/);
+await assert.rejects(() => toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "x", from_ref: "../../../../../x/y/git/ref/heads/main", task_id: "T" }), /unqualified branch name/);
+await assert.rejects(() => toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "a/../b", from_ref: HEAD, task_id: "T" }), /unqualified branch name/);
+await assert.rejects(() => toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "a//b", from_ref: HEAD, task_id: "T" }), /unqualified branch name/);
+await assert.rejects(() => toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "a/./b", from_ref: HEAD, task_id: "T" }), /unqualified branch name/);
+assert.equal(calls.length, 0, "no GitHub request at all on dot-segment rejection");
+console.log("branch dot-segment rejection PASS");
 
 console.log("commit-tools test PASS (all)");
