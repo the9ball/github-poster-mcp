@@ -2,17 +2,18 @@
 // エージェントは Bearer トークンで認証し、MCP tools/call 経由で GitHub への
 // コメント投稿・Issue / PR 作成・bot 名義コミット・ブランチ作成・本文更新・
 // Ready / Draft 切り替え・Issue クローズ・コメント編集・PR クローズ・
-// ブランチ削除・ラベル付与 / 取り外し・ラベル作成と、対応範囲の照会
-// (読み取り専用) を依頼する。
+// ブランチ削除・ラベル付与 / 取り外し・ラベル作成・PR の base 変更と、
+// 対応範囲の照会 (読み取り専用) を依頼する。
 // GitHub App の秘密鍵は Worker の secret にのみ置く。
 //
-// PoC スコープ: App 1 つ (Muse) / ツール 16 本 (github_post_comment,
+// PoC スコープ: App 1 つ (Muse) / ツール 17 本 (github_post_comment,
 // github_create_issue, github_create_pull_request, github_create_commit,
 // github_create_branch, github_update_issue_body,
 // github_update_pull_request_body, github_set_pull_request_draft,
 // github_close_issue, github_update_comment, github_close_pull_request,
 // github_delete_branch, github_add_labels, github_remove_label,
-// github_create_label, github_get_capabilities) /
+// github_create_label, github_change_pull_request_base,
+// github_get_capabilities) /
 // 対象リポジトリは env.ALLOWED_REPOS (カンマ区切り) の allowlist 制。
 // 作成系ツールは task_id と関与したすべての AI の申告を必須とし、
 // 本文末尾へ固定書式フッターを自動付与する (所有者判断: .dotfiles Issue #511)。
@@ -1171,6 +1172,66 @@ async function toolCreateLabel(env, args) {
   return { id: data.id, name: data.name, color, description: confirmedDescription, created: true };
 }
 
+// ---- PR の base 変更 ----
+// 積み上げ PR の retarget 用途。base の取り違えを防ぐため、現在の base と
+// 引数 expected_base の一致を必須にする (楽観的照合)。一致しない場合は
+// 変更せず拒否する。新しい base のブランチが存在しない場合と、head
+// ブランチ自身を base に指定した場合は拒否する。既に新しい base に
+// なっている場合は何もせず changed: false を返す (冪等)。変更は PATCH の
+// 応答が対象そのものを返し、base が新しい base に変わり、head が変更前と
+// 一致していることを確認してから成功とし、確認できない応答は結果不明
+// として扱う (成功の監査ログも書かない)。base を変えると PR の差分と
+// 比較対象が変わり、mergeable 状態も変わり得るため、戻り値には変更後の
+// base と head を含める。
+async function toolChangePullRequestBase(env, args) {
+  const { repo, number, base, task_id } = args || {};
+  requireAllowedRepo(env, repo);
+  if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
+  requireBranchName(base, "base");
+  requireBranchName(args && args.expected_base, "expected_base");
+  const expectedBase = args.expected_base;
+  const current = await getFromGitHub(env, `/repos/${repo}/pulls/${number}`, "pull request lookup");
+  if (!current || current.number !== number || typeof current.id !== "number" ||
+      !current.base || typeof current.base.ref !== "string" ||
+      !current.head || typeof current.head.ref !== "string") {
+    throw new Error("could not confirm the target pull request");
+  }
+  if (current.state !== "open") throw new Error("only open pull requests can change base");
+  const currentBase = current.base.ref;
+  const headRef = current.head.ref;
+  if (currentBase !== expectedBase) {
+    throw new Error(`base mismatch: the pull request's current base is "${currentBase}", not expected_base "${expectedBase}"; re-read the current base and retry`);
+  }
+  if (currentBase === base) {
+    // 既に新しい base なら何もしない (冪等)。監査ログも書かない。
+    return { id: current.id, number, url: current.html_url, base: currentBase, head: headRef, changed: false };
+  }
+  if (base === headRef) {
+    throw new Error("the new base must not be the pull request's own head branch");
+  }
+  // 新しい base のブランチが存在することを照会で確かめる。「不在」と
+  // 言えるのは対象 ref への 404 のときだけであり、不正な応答・通信失敗は
+  // getRefShaOrNull が状態不明として投げるため、そのまま伝播して
+  // 書き込まない (監査ログも書かない)。
+  const baseSha = await getRefShaOrNull(env, repo, base);
+  if (!baseSha) throw new Error(`base branch not found: ${base}`);
+  const data = await patchToGitHub(env, `/repos/${repo}/pulls/${number}`, { base }, "pull request base change");
+  // PATCH 応答の事後確認 (本文更新と同様): 応答が対象そのものを返し、
+  // base が新しい base に変わり、head が変更前と一致していることを
+  // 確認してから成功とする。確認できない応答は結果不明として返し、
+  // 成功の監査ログも書かない。
+  const confirmed = data !== null && typeof data === "object"
+    && data.id === current.id && data.number === number
+    && data.base && data.base.ref === base
+    && data.head && data.head.ref === headRef;
+  if (!confirmed) {
+    throw new Error("github pull request base change: the request was sent but the outcome is unknown (the response did not confirm the new base); it may already have been applied, so check before retrying");
+  }
+  const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "muse", tool: "github_change_pull_request_base", repo, number, pr_id: data.id, url: data.html_url, task_id: task_id || null, base_from: currentBase, base_to: base, head: headRef };
+  await writeAudit(env, audit, data.id);
+  return { id: data.id, number: data.number, url: data.html_url, base: data.base.ref, head: data.head.ref, changed: true };
+}
+
 // ---- 対応範囲の照会 (読み取り専用) ----
 // 経路選択の前に、対象リポジトリと操作へこの Worker が対応しているかを
 // 確認するためのツール。GitHub API は呼ばず、監査ログも書かない
@@ -1412,6 +1473,20 @@ const TOOLS = [{
     required: ["repo", "name", "color"],
   },
 }, {
+  name: "github_change_pull_request_base",
+  description: "Change the base branch of an open GitHub pull request (for retargeting a stacked pull request) as this agent's GitHub App bot. repo must be in the Worker's allowlist. expected_base (the pull request's current base branch) is required, and the change is refused when the current base does not match it, so a pull request whose base moved since it was read is never retargeted blindly. The new base branch must already exist in the repository, and the pull request's own head branch cannot be used as the new base. If the pull request already targets the new base, nothing changes and the result reports changed: false. Changing the base changes what the pull request is compared against, so its diff and mergeable state may change; the result includes the new base and the head branch.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      number: { type: "integer", description: "pull request number" },
+      base: { type: "string", description: "new base branch (unqualified name; must already exist in the repository)" },
+      expected_base: { type: "string", description: "the pull request's current base branch; the change is refused when it does not match" },
+      task_id: { type: "string", description: "optional task identifier recorded in the audit log" },
+    },
+    required: ["repo", "number", "base", "expected_base"],
+  },
+}, {
   name: "github_get_capabilities",
   description: "Report what this Worker supports: the agent name, the repositories in the Worker's allowlist, and the names of the tools it exposes. Read-only: takes no arguments, calls no GitHub API, and writes nothing (no audit log). Use it before choosing a route to check that the target repository and operation are supported by this Worker.",
   inputSchema: {
@@ -1429,7 +1504,7 @@ async function handleMcp(env, req) {
     return jsonRpcResult(msg.id, {
       protocolVersion: "2025-03-26",
       capabilities: { tools: {} },
-      serverInfo: { name: "github-poster-mcp", version: "0.2.3" },
+      serverInfo: { name: "github-poster-mcp", version: "0.2.4" },
     });
   }
   if (msg.method === "ping") return jsonRpcResult(msg.id, {});
@@ -1454,6 +1529,7 @@ async function handleMcp(env, req) {
       else if (name === "github_add_labels") out = await toolAddLabels(env, args);
       else if (name === "github_remove_label") out = await toolRemoveLabel(env, args);
       else if (name === "github_create_label") out = await toolCreateLabel(env, args);
+      else if (name === "github_change_pull_request_base") out = await toolChangePullRequestBase(env, args);
       else if (name === "github_get_capabilities") out = toolGetCapabilities(env);
       else throw new Error(`unknown tool: ${name}`);
       return jsonRpcResult(msg.id, { content: [{ type: "text", text: JSON.stringify(out) }] });
