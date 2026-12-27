@@ -84,8 +84,25 @@ assert.ok(issuePost, "issue POST called");
 assert.equal(issuePost.opts.headers.Authorization, "Bearer test-token");
 const issuePayload = JSON.parse(issuePost.opts.body);
 assert.equal(issuePayload.title, "t");
-assert.equal(issuePayload.body, "hello" + expectedFooter);
+assert.equal(issuePayload.body, "hello\n" + expectedFooter);
 console.log("create issue PASS");
+
+// ---- フッター結合: 本文末尾の改行と見出し化防止 ----
+async function issueBodyFor(body) {
+  calls.length = 0;
+  await toolCreateIssue(env, { repo: "the9ball/.dotfiles", title: "t", body, ...DECL });
+  return JSON.parse(calls.find((c) => c.url.endsWith("/issues")).opts.body).body;
+}
+// 末尾に改行が 1 つある本文でも、余分な空行は増えず同じ形になる
+assert.equal(await issueBodyFor("hello\n"), "hello\n" + expectedFooter);
+// 末尾に改行が複数ある本文も同じ形にそろう
+assert.equal(await issueBodyFor("hello\n\n\n"), "hello\n" + expectedFooter);
+// 本文の最後の行 (Refs 行など) が区切り線で見出しにならないこと
+const refsBody = await issueBodyFor("some text\n\nRefs #511");
+assert.equal(refsBody, "some text\n\nRefs #511\n" + expectedFooter);
+assert.ok(refsBody.includes("Refs #511\n\n---"), "blank line before the footer rule");
+assert.ok(!refsBody.includes("Refs #511\n---"), "last body line must not become a heading");
+console.log("footer join PASS");
 
 // ---- Issue 作成: 拒否系 (GitHub へは投げない) ----
 calls.length = 0;
@@ -104,7 +121,7 @@ const prPayload = JSON.parse(calls.find((c) => c.url.endsWith("/pulls")).opts.bo
 assert.equal(prPayload.head, "feat-x");
 assert.equal(prPayload.base, "main");
 assert.equal(prPayload.draft, true);
-assert.equal(prPayload.body, "pb" + expectedFooter);
+assert.equal(prPayload.body, "pb\n" + expectedFooter);
 console.log("create pull request (explicit base) PASS");
 
 // ---- PR 作成: base 省略時はデフォルトブランチ ----
@@ -125,5 +142,30 @@ await assert.rejects(() => toolCreatePullRequest(env, { repo: "the9ball/.dotfile
 await assert.rejects(() => toolCreatePullRequest(env, { repo: "the9ball/.dotfiles", title: "p", body: "b", head: "bad branch", ...DECL }), /head/);
 assert.equal(calls.filter((c) => c.url.endsWith("/pulls")).length, 0, "no pulls POST on rejection");
 console.log("create pull request rejection PASS");
+
+// ---- 送信後の結果不明な失敗 (P3-1): 作成済みの可能性と確認を促す文言 ----
+const originalFetch = globalThis.fetch;
+// 応答の読み取り (json) に失敗するケース
+globalThis.fetch = async (url, opts = {}) => {
+  if (url.endsWith("/issues")) {
+    return { ok: true, status: 201, json: async () => { throw new Error("unexpected end of JSON input"); }, text: async () => "" };
+  }
+  return originalFetch(url, opts);
+};
+await assert.rejects(
+  () => toolCreateIssue(env, { repo: "the9ball/.dotfiles", title: "t", body: "b", ...DECL }),
+  /may already have been created, so check before retrying/
+);
+// 送信時の通信失敗 (fetch 自体が投げる) ケース
+globalThis.fetch = async (url, opts = {}) => {
+  if (url.endsWith("/pulls")) throw new Error("network error");
+  return originalFetch(url, opts);
+};
+await assert.rejects(
+  () => toolCreatePullRequest(env, { repo: "the9ball/.dotfiles", title: "p", body: "b", head: "feat-x", base: "main", ...DECL }),
+  /may already have been created, so check before retrying/
+);
+globalThis.fetch = originalFetch;
+console.log("unknown outcome error PASS");
 
 console.log("create-tools test PASS (all)");

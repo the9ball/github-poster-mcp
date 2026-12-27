@@ -149,7 +149,8 @@ function buildFooter(decl) {
 }
 
 function withFooter(body, decl) {
-  const full = body + buildFooter(decl);
+  // Without a blank line, "---" turns the last body line into a heading.
+  const full = body.replace(/\s+$/, "") + "\n" + buildFooter(decl);
   if (full.length > 60000) throw new Error("body with footer must be <= 60000 chars");
   return full;
 }
@@ -162,12 +163,19 @@ async function writeAudit(env, audit, kvId) {
 
 async function postToGitHub(env, path, payload, what) {
   const token = await getInstallationToken(env);
-  const res = await fetch(`https://api.github.com${path}`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp", "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json();
+  let res, data;
+  try {
+    res = await fetch(`https://api.github.com${path}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp", "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    data = await res.json();
+  } catch (e) {
+    // 送信後の通信・読み取り失敗は結果不明であり、作成済みの可能性がある。
+    // そのまま再試行すると二重に作成されるため、確認を促す文言を含める。
+    throw new Error(`github ${what}: the request was sent but the outcome is unknown (${e.message}); it may already have been created, so check before retrying`);
+  }
   if (!res.ok) throw new Error(`github ${what} failed: ${res.status} ${JSON.stringify(data).slice(0, 300)}`);
   return data;
 }
