@@ -2,25 +2,27 @@
 // エージェントは Bearer トークンで認証し、MCP tools/call 経由で GitHub への
 // コメント投稿・Issue / PR 作成・bot 名義コミット・ブランチ作成・本文更新・
 // Ready / Draft 切り替え・Issue クローズ・コメント編集・PR クローズ・
-// ブランチ削除・ラベル付与 / 取り外し・ラベル作成・PR の base 変更と、
-// 対応範囲の照会 (読み取り専用) を依頼する。
+// ブランチ削除・ラベル付与 / 取り外し・ラベル作成・PR の base 変更・
+// ブランチマージと、対応範囲の照会 (読み取り専用) を依頼する。
 // GitHub App の秘密鍵は Worker の secret にのみ置く。
 //
-// PoC スコープ: App 1 つ (Muse) / ツール 17 本 (github_post_comment,
+// PoC スコープ: App 1 つ (Muse) / ツール 18 本 (github_post_comment,
 // github_create_issue, github_create_pull_request, github_create_commit,
 // github_create_branch, github_update_issue_body,
 // github_update_pull_request_body, github_set_pull_request_draft,
 // github_close_issue, github_update_comment, github_close_pull_request,
 // github_delete_branch, github_add_labels, github_remove_label,
-// github_create_label, github_change_pull_request_base,
+// github_create_label, github_change_pull_request_base, github_merge_branch,
 // github_get_capabilities) /
 // 対象リポジトリは env.ALLOWED_REPOS (カンマ区切り) の allowlist 制。
 // 作成系ツールは task_id と関与したすべての AI の申告を必須とし、
 // 本文末尾へ固定書式フッターを自動付与する (所有者判断: .dotfiles Issue #511)。
 // コミットは GraphQL の createCommitOnBranch で作り、作者は App の bot、
 // 署名は GitHub が付ける。Co-Authored-By は申告から道具側が生成する。
-// マージ・auto-merge は含めない。コメント編集は自 App の bot が投稿した
-// コメントに限り、ブランチ削除は先端 OID の照合つきの専用ツールでのみ行う。
+// PR のマージ・auto-merge は含めない (ブランチ同士のマージは、デフォルト
+// ブランチを取り込み先にしない専用ツールでのみ行う)。コメント編集は
+// 自 App の bot が投稿したコメントに限り、ブランチ削除は先端 OID の
+// 照合つきの専用ツールでのみ行う。
 
 const TOKEN_CACHE = { token: null, expiresAt: 0 };
 
@@ -1232,6 +1234,113 @@ async function toolChangePullRequestBase(env, args) {
   return { id: data.id, number: data.number, url: data.html_url, base: data.base.ref, head: data.head.ref, changed: true };
 }
 
+// ---- ブランチマージ ----
+// 積み上げ PR で上流ブランチやデフォルトブランチの進みを PR ブランチへ
+// 取り込む用途。取り込み先 (base) がリポジトリのデフォルトブランチの
+// 場合は拒否する (デフォルトブランチへの直接マージはこのツールでは
+// 行わない)。base と head が同じブランチの場合も拒否する。両ブランチの
+// 存在と、現在の base 先端が必須引数 expected_base_oid と一致することを
+// 確認し、一致しない場合はマージしない (楽観的照合)。head が既に base
+// へ取り込み済み (祖先) の場合は何もせず changed: false を返す (冪等)。
+// マージは GitHub の Merge a branch API で行い、競合 (409) は自動解決
+// せずそのまま返す。応答のマージコミットについて、親に変更前の base
+// 先端と head 先端が含まれることを確認してから成功とし、確認できない
+// 応答は結果不明として扱う (成功の監査ログも書かない)。
+// 取り込み元は、存在照会で読み取った head 先端 OID に固定する。
+// compare は baseOid...headOid を比較し、Merge a branch API の head
+// にもその OID を渡すため、照会後に head ブランチが動いても、対象は
+// 読み取ったコミットだけになる。
+// 残存リスク: 照合からマージまでの間に base が動く競合は防げない。
+// Merge a branch API には expected_base_oid を渡す条件がないため、
+// expected_base_oid の照合は呼び出し時点で古い前提を検出するための
+// ものであり、マージ自体は API 呼び出し時点の base 先端に対して行われる。
+function isCommitOid(value) {
+  return typeof value === "string" && /^[0-9a-fA-F]{40}$/.test(value);
+}
+
+async function getBranchComparison(env, repo, baseOid, headOid) {
+  const data = await getFromGitHub(env, `/repos/${repo}/compare/${baseOid}...${headOid}`, "branch comparison");
+  const status = data && data.status;
+  const aheadBy = data && data.ahead_by;
+  const behindBy = data && data.behind_by;
+  const baseCommitOid = data && data.base_commit && data.base_commit.sha;
+  const mergeBaseOid = data && data.merge_base_commit && data.merge_base_commit.sha;
+  const statuses = ["ahead", "behind", "identical", "diverged"];
+  if (!data || typeof data !== "object" || !statuses.includes(status) ||
+      !Number.isInteger(aheadBy) || aheadBy < 0 ||
+      !Number.isInteger(behindBy) || behindBy < 0 ||
+      !isCommitOid(baseCommitOid) || baseCommitOid.toLowerCase() !== baseOid ||
+      !isCommitOid(mergeBaseOid)) {
+    throw new Error("github branch comparison: the response did not confirm the requested branches and head oids; the branch state is unknown, so check before retrying");
+  }
+  const alreadyMerged = (status === "behind" || status === "identical") && aheadBy === 0;
+  const needsMerge = (status === "ahead" || status === "diverged") && aheadBy > 0;
+  if (!alreadyMerged && !needsMerge) {
+    throw new Error("github branch comparison: the response did not consistently report whether the head branch is already merged; the branch state is unknown, so check before retrying");
+  }
+  if (alreadyMerged && mergeBaseOid.toLowerCase() !== headOid) {
+    throw new Error("github branch comparison: the response did not confirm the head branch as an ancestor of the base branch; the branch state is unknown, so check before retrying");
+  }
+  return { alreadyMerged };
+}
+
+async function toolMergeBranch(env, args) {
+  const { repo, base, head, task_id } = args || {};
+  requireAllowedRepo(env, repo);
+  requireBranchName(base, "base");
+  requireBranchName(head, "head");
+  if (!isCommitOid(args && args.expected_base_oid)) {
+    throw new Error("expected_base_oid must be a 40-char hex commit OID");
+  }
+  const expectedBaseOid = args.expected_base_oid.toLowerCase();
+  if (base === head) throw new Error("base and head must be different branches");
+  const repoData = await getFromGitHub(env, `/repos/${repo}`, "repo lookup");
+  if (!repoData || typeof repoData.default_branch !== "string" || repoData.default_branch.length === 0) {
+    throw new Error("could not determine the default branch");
+  }
+  if (base === repoData.default_branch) {
+    throw new Error("the default branch cannot be the merge target; merge into a working branch instead");
+  }
+  // 両ブランチの存在確認。「不在」と言えるのは対象 ref への 404 の
+  // ときだけであり、不正な応答・通信失敗は getRefShaOrNull が状態不明
+  // として投げるため、そのまま伝播して書き込まない (監査ログも書かない)。
+  const baseOidOrNull = await getRefShaOrNull(env, repo, base);
+  if (!baseOidOrNull) throw new Error(`base branch not found: ${base}`);
+  const baseOid = baseOidOrNull.toLowerCase();
+  if (baseOid !== expectedBaseOid) {
+    throw new Error("base head mismatch: the base branch's current head does not match expected_base_oid; re-read the current head and retry");
+  }
+  const headOidOrNull = await getRefShaOrNull(env, repo, head);
+  if (!headOidOrNull) throw new Error(`head branch not found: ${head}`);
+  const headOid = headOidOrNull.toLowerCase();
+  const comparison = await getBranchComparison(env, repo, baseOid, headOid);
+  if (comparison.alreadyMerged) {
+    // 既に取り込み済みなら何もしない (冪等)。マージ API は呼ばず、
+    // 監査ログも書かない。
+    return { repo, base, head, base_oid: baseOid, head_oid: headOid, merge_commit_oid: null, changed: false };
+  }
+  const data = await postToGitHub(env, `/repos/${repo}/merges`, { base, head: headOid }, "branch merge");
+  // 応答の事後確認: 応答がマージコミットそのものであり、その親に
+  // 変更前の base 先端と head 先端が含まれることを確認してから成功
+  // とする。確認できない応答は結果不明として返し、成功の監査ログも
+  // 書かない。
+  const parentOids = data && Array.isArray(data.parents)
+    ? data.parents.map((p) => p && typeof p.sha === "string" ? p.sha.toLowerCase() : null)
+    : [];
+  const confirmed = data !== null && typeof data === "object"
+    && isCommitOid(data.sha)
+    && parentOids.length === 2
+    && parentOids.includes(baseOid)
+    && parentOids.includes(headOid);
+  if (!confirmed) {
+    throw new Error("github branch merge: the request was sent but the outcome is unknown (the response did not confirm a merge commit whose parents are the previous base and head oids); it may already have been applied, so check before retrying");
+  }
+  const mergeCommitOid = data.sha.toLowerCase();
+  const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "muse", tool: "github_merge_branch", repo, base, head, base_oid: baseOid, head_oid: headOid, merge_commit_oid: mergeCommitOid, url: data.html_url || null, task_id: task_id || null };
+  await writeAudit(env, audit, mergeCommitOid);
+  return { repo, base, head, base_oid: baseOid, head_oid: headOid, merge_commit_oid: mergeCommitOid, url: data.html_url || null, changed: true };
+}
+
 // ---- 対応範囲の照会 (読み取り専用) ----
 // 経路選択の前に、対象リポジトリと操作へこの Worker が対応しているかを
 // 確認するためのツール。GitHub API は呼ばず、監査ログも書かない
@@ -1487,6 +1596,20 @@ const TOOLS = [{
     required: ["repo", "number", "base", "expected_base"],
   },
 }, {
+  name: "github_merge_branch",
+  description: "Merge one branch (head) into another branch (base) as this agent's GitHub App bot, for bringing upstream progress into a stacked pull request branch. repo must be in the Worker's allowlist. The repository's default branch cannot be the merge target, and base and head must be different branches that both already exist. expected_base_oid (the base branch's current head commit OID) is required, and the merge is refused when the current base head does not match it. If the head branch is already merged into the base (an ancestor of it), nothing changes and the result reports changed: false. A merge conflict (409) is returned as a conflict and is never resolved automatically. The source is pinned to the head OID the tool read: the comparison uses that OID and the merge API is called with that OID as its head, so commits added to the source branch after the read are not merged. The base check is not atomic: the merge API does not accept an expected base OID, so if the base branch moves after the check, the merge is applied to the moved base head; the check only refuses a base that had already moved when it was read.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      base: { type: "string", description: "target branch to merge into (unqualified name; must not be the repository's default branch)" },
+      head: { type: "string", description: "source branch to merge from (unqualified name)" },
+      expected_base_oid: { type: "string", description: "the base branch's current head commit OID (40 hex chars); the merge is refused when it does not match" },
+      task_id: { type: "string", description: "optional task identifier recorded in the audit log" },
+    },
+    required: ["repo", "base", "head", "expected_base_oid"],
+  },
+}, {
   name: "github_get_capabilities",
   description: "Report what this Worker supports: the agent name, the repositories in the Worker's allowlist, and the names of the tools it exposes. Read-only: takes no arguments, calls no GitHub API, and writes nothing (no audit log). Use it before choosing a route to check that the target repository and operation are supported by this Worker.",
   inputSchema: {
@@ -1504,7 +1627,7 @@ async function handleMcp(env, req) {
     return jsonRpcResult(msg.id, {
       protocolVersion: "2025-03-26",
       capabilities: { tools: {} },
-      serverInfo: { name: "github-poster-mcp", version: "0.2.4" },
+      serverInfo: { name: "github-poster-mcp", version: "0.2.5" },
     });
   }
   if (msg.method === "ping") return jsonRpcResult(msg.id, {});
@@ -1530,6 +1653,7 @@ async function handleMcp(env, req) {
       else if (name === "github_remove_label") out = await toolRemoveLabel(env, args);
       else if (name === "github_create_label") out = await toolCreateLabel(env, args);
       else if (name === "github_change_pull_request_base") out = await toolChangePullRequestBase(env, args);
+      else if (name === "github_merge_branch") out = await toolMergeBranch(env, args);
       else if (name === "github_get_capabilities") out = toolGetCapabilities(env);
       else throw new Error(`unknown tool: ${name}`);
       return jsonRpcResult(msg.id, { content: [{ type: "text", text: JSON.stringify(out) }] });
