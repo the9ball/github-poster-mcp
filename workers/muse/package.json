@@ -3,5 +3,5 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "scripts": { "test": "node test/keyconv.test.mjs && node test/create-tools.test.mjs" }
+  "scripts": { "test": "node test/keyconv.test.mjs && node test/create-tools.test.mjs && node test/commit-tools.test.mjs && node test/client-create-commit.test.mjs" }
 }

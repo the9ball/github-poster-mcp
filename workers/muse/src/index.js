@@ -2,12 +2,15 @@
 // エージェントは Bearer トークンで認証し、MCP tools/call 経由で GitHub への
 // コメント投稿だけを依頼する。GitHub App の秘密鍵は Worker の secret にのみ置く。
 //
-// PoC スコープ: App 1 つ (Muse) / ツール 3 本 (github_post_comment,
-// github_create_issue, github_create_pull_request) /
+// PoC スコープ: App 1 つ (Muse) / ツール 5 本 (github_post_comment,
+// github_create_issue, github_create_pull_request, github_create_commit,
+// github_create_branch) /
 // 対象リポジトリは env.ALLOWED_REPOS (カンマ区切り) の allowlist 制。
 // 作成系ツールは task_id と関与したすべての AI の申告を必須とし、
 // 本文末尾へ固定書式フッターを自動付与する (所有者判断: .dotfiles Issue #511)。
-// マージ・auto-merge・ブランチ操作は含めない。
+// コミットは GraphQL の createCommitOnBranch で作り、作者は App の bot、
+// 署名は GitHub が付ける。Co-Authored-By は申告から道具側が生成する。
+// マージ・auto-merge・ブランチ削除は含めない (ブランチは作成のみ)。
 
 const TOKEN_CACHE = { token: null, expiresAt: 0 };
 
@@ -82,6 +85,34 @@ async function getInstallationToken(env) {
   return data.token;
 }
 
+// ---- App bot の同一性 (Co-Authored-By の除外判定に使う) ----
+// 除外は「[bot] なら何でも」ではなく、author である App bot 本人の正確な
+// 同一性 (ログイン名と noreply メールアドレス) に限る。他の bot の関与を
+// 落とさないため、同一性は GitHub API で確定させる。
+// 認証方式はエンドポイントの契約に合わせる: GET /app は App JWT で取得
+// するが、GET /users は App JWT をサポート対象としていないため、
+// インストールトークンで取得する (JWT を使い回さない)。
+const BOT_CACHE = { identity: null };
+async function getBotIdentity(env) {
+  if (BOT_CACHE.identity) return BOT_CACHE.identity;
+  const jwt = await signJwt(env);
+  const jwtHeaders = { Authorization: `Bearer ${jwt}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp" };
+  const appRes = await fetch("https://api.github.com/app", { headers: jwtHeaders });
+  if (!appRes.ok) throw new Error(`app lookup failed: ${appRes.status}`);
+  const app = await appRes.json();
+  if (!app || typeof app.slug !== "string" || app.slug.length === 0) throw new Error("could not determine the app slug");
+  const login = `${app.slug}[bot]`;
+  const token = await getInstallationToken(env);
+  const userRes = await fetch(`https://api.github.com/users/${encodeURIComponent(login)}`, {
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp" },
+  });
+  if (!userRes.ok) throw new Error(`bot user lookup failed: ${userRes.status}`);
+  const user = await userRes.json();
+  if (!user || typeof user.id !== "number") throw new Error("could not determine the bot user id");
+  BOT_CACHE.identity = { name: login, email: `${user.id}+${login}@users.noreply.github.com` };
+  return BOT_CACHE.identity;
+}
+
 // ---- 共通バリデーション ----
 function parseAllowlist(env) {
   return (env.ALLOWED_REPOS || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -110,8 +141,16 @@ function requireBodyText(body) {
 }
 
 function requireBranchName(value, name) {
-  if (typeof value !== "string" || value.length === 0 || value.length > 255 || /\s/.test(value)) {
-    throw new Error(`${name} must be a branch name without whitespace (1..255 chars)`);
+  // 完全修飾名 (refs/heads/... 等) は受け付けない。GraphQL は修飾名も受理する
+  // ため、素のブランチ名だけに限らないと、デフォルトブランチ等の照合を
+  // 別表記で抜けられてしまう。
+  // 空セグメントと "." / ".." セグメントも受け付けない。".." は URL の
+  // パーセントエンコードでは変化しないため、そのまま URL に埋めると
+  // 正規化で上の階層へ移動し、タグ等のブランチ以外の参照や、許可リスト
+  // (ALLOWED_REPOS) 外のリポジトリを参照できてしまう。
+  if (typeof value !== "string" || value.length === 0 || value.length > 255 || /\s/.test(value) || value.startsWith("refs/") ||
+      value.split("/").some((seg) => seg === "" || seg === "." || seg === "..")) {
+    throw new Error(`${name} must be an unqualified branch name without whitespace (1..255 chars)`);
   }
 }
 
@@ -184,6 +223,71 @@ async function postToGitHub(env, path, payload, what) {
   return data;
 }
 
+// GraphQL 呼び出し。REST と同じく、送信後の結果不明な失敗は
+// 「作成済みの可能性があるため再試行前に確認する」旨を含めて返す。
+// 確定した拒否と結果不明は区別する:
+// - data キー自体がない errors 応答は、実行前に拒否された (検証エラー等)
+//   確定した失敗として扱う。GraphQL 仕様上、実行前エラーは data を伴わない。
+// - data の各フィールドがすべて null で errors がある応答は、理由
+//   (errors) をエラー文に残したうえで、原則として結果不明として扱う。
+//   実行時エラー (値解決・型変換など) でも結果フィールドは null になり
+//   得て、null であること自体は副作用が無かった証明にならないためである。
+//   例外は、errors のすべてが STALE_DATA (各エラーの type または
+//   extensions.code で識別) の場合だけとする。STALE_DATA は
+//   createCommitOnBranch の expectedHeadOid 前提条件 (楽観ロック) の
+//   不一致を表し、その場合はコミットを作成する代わりに拒否されるため、
+//   作成されていないことが言える。コードを持たないエラーや他のコードが
+//   1 件でも混ざれば、証明できないものとして結果不明に倒す。
+// - data が null で errors がある場合と、data の欠落した応答は、作成された
+//   かどうかを応答だけでは判断できないため結果不明として扱う。
+// - data と errors が同時にある場合でも、mutation の結果が返っていれば
+//   作成は成立しており、呼び出し側の検証に委ねる。
+async function graphqlToGitHub(env, query, variables, what) {
+  const token = await getInstallationToken(env);
+  let res, data;
+  try {
+    res = await fetch("https://api.github.com/graphql", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp", "Content-Type": "application/json" },
+      body: JSON.stringify({ query, variables }),
+    });
+    data = await res.json();
+  } catch (e) {
+    throw new Error(`github ${what}: the request was sent but the outcome is unknown (${e.message}); it may already have been created, so check before retrying`);
+  }
+  if (!res.ok) {
+    const hint = res.status >= 500 ? "; it may already have been created, so check before retrying" : "";
+    throw new Error(`github ${what} failed: ${res.status} ${JSON.stringify(data).slice(0, 300)}${hint}`);
+  }
+  const errors = data && Array.isArray(data.errors) && data.errors.length > 0 ? data.errors : null;
+  const payload = data && typeof data === "object" && "data" in data ? data.data : undefined;
+  if (errors) {
+    const messages = errors.map((e) => e.message).join("; ").slice(0, 300);
+    if (payload === undefined) {
+      throw new Error(`github ${what} failed: ${messages}`);
+    }
+    if (payload === null) {
+      throw new Error(`github ${what}: the request was sent but the outcome is unknown (${messages}); it may already have been created, so check before retrying`);
+    }
+    if (typeof payload === "object" && Object.values(payload).every((v) => v === null)) {
+      // data の各フィールドがすべて null で errors がある応答。理由は
+      // 残すが、実行時エラーでは副作用が無かったことを証明できないため
+      // 原則は結果不明とし、STALE_DATA のみで構成される場合だけ前提条件
+      // で拒否された確定した失敗として扱う (上のコメント参照)。
+      const definite = errors.every((e) => e && (e.type === "STALE_DATA" || (e.extensions && e.extensions.code === "STALE_DATA")));
+      if (definite) {
+        throw new Error(`github ${what} failed: ${messages}`);
+      }
+      throw new Error(`github ${what}: the request was sent but the outcome is unknown (${messages}); it may already have been created, so check before retrying`);
+    }
+    return payload;
+  }
+  if (payload === undefined || payload === null) {
+    throw new Error(`github ${what}: the request was sent but the outcome is unknown (the response had no data); it may already have been created, so check before retrying`);
+  }
+  return payload;
+}
+
 async function getFromGitHub(env, path, what) {
   const token = await getInstallationToken(env);
   const res = await fetch(`https://api.github.com${path}`, {
@@ -239,6 +343,183 @@ async function toolCreatePullRequest(env, args) {
   return { id: data.id, number: data.number, url: data.html_url, user: data.user && data.user.login, head: data.head && data.head.ref, base: data.base && data.base.ref };
 }
 
+// ---- コミット用バリデーション ----
+// コミットの申告は、Co-Authored-By トレーラーへ転記するため、
+// involved_ais の各要素を「名前 <メールアドレス>」の形に限る。
+const CO_AUTHOR_FORMAT = /^[^<>]{1,200} <[^<>\s]+@[^<>\s]+>$/;
+function requireCommitDeclaration(args) {
+  const decl = requireDeclaration(args);
+  for (const ai of decl.involved_ais) {
+    if (!CO_AUTHOR_FORMAT.test(ai.trim())) {
+      throw new Error("involved_ais entries for commits must be in 'Name <email>' form");
+    }
+  }
+  return decl;
+}
+
+function hasCoAuthorLine(text) {
+  return typeof text === "string" && text.split(/\r?\n/).some((line) => /^co-authored-by\s*:/i.test(line));
+}
+
+// author である App bot 本人を指す要素だけを Co-Authored-By から除く。
+// 除外は bot の正確な同一性 (名前とメールアドレスの両方が一致) の場合に
+// 限る。他の bot の関与は落とさない。
+function isAuthorBot(entry, botIdentity) {
+  if (!botIdentity) return false;
+  const m = entry.trim().match(/^([^<>]+)<([^<>]+)>$/);
+  if (!m) return false;
+  return m[1].trim() === botIdentity.name && m[2].trim() === botIdentity.email;
+}
+
+// コミットメッセージの組み立て: headline + (body) + Co-Authored-By トレーラー。
+// トレーラーは申告 (involved_ais) から道具側が生成する (要素は trim して使う)。
+function commitMessageParts(headline, body, decl, botIdentity) {
+  const trailers = decl.involved_ais
+    .map((e) => e.trim())
+    .filter((e) => !isAuthorBot(e, botIdentity))
+    .map((e) => `Co-Authored-By: ${e}`);
+  let fullBody = typeof body === "string" ? body.replace(/\s+$/, "") : "";
+  if (trailers.length > 0) fullBody = fullBody ? `${fullBody}\n\n${trailers.join("\n")}` : trailers.join("\n");
+  return { headline, body: fullBody };
+}
+
+function requireRepoPath(value, name) {
+  if (typeof value !== "string" || value.length === 0 || value.length > 4096 || value.startsWith("/") || value.includes("\0") ||
+      value.split("/").some((seg) => seg === "" || seg === "..")) {
+    throw new Error(`${name} must be a repository-relative path`);
+  }
+}
+
+const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+// 1 ファイルあたりの上限 (デコード後のバイト数)。createCommitOnBranch で
+// 扱える範囲に収め、巨大な内容の送信を入り口で止める。
+const MAX_FILE_BYTES = 1024 * 1024;
+function base64DecodedLength(s) {
+  const padding = s.endsWith("==") ? 2 : s.endsWith("=") ? 1 : 0;
+  return Math.floor(s.length / 4) * 3 - padding;
+}
+function requireFileChanges(args) {
+  const additions = args.additions === undefined ? [] : args.additions;
+  const deletions = args.deletions === undefined ? [] : args.deletions;
+  if (!Array.isArray(additions) || additions.length > 300) throw new Error("additions must be an array of at most 300 entries");
+  if (!Array.isArray(deletions) || deletions.length > 300) throw new Error("deletions must be an array of at most 300 entries");
+  if (additions.length === 0 && deletions.length === 0) throw new Error("additions and deletions must not both be empty");
+  const seen = new Set();
+  const normAdditions = additions.map((a, i) => {
+    if (!a || typeof a !== "object") throw new Error(`additions[${i}] must be an object with path and contents`);
+    requireRepoPath(a.path, `additions[${i}].path`);
+    if (typeof a.contents !== "string" || !BASE64_RE.test(a.contents)) throw new Error(`additions[${i}].contents must be base64`);
+    if (base64DecodedLength(a.contents) > MAX_FILE_BYTES) throw new Error(`additions[${i}].contents exceeds the per-file limit of ${MAX_FILE_BYTES} bytes (decoded)`);
+    // createCommitOnBranch にはモード指定の項目がない。通常ファイル (100644)
+    // 以外 (実行権限付きファイルの追加やモード変更) はこの道具では扱わない。
+    if (a.mode !== undefined && String(a.mode) !== "100644") {
+      throw new Error(`additions[${i}].mode: only regular files (100644) are supported; use the conventional push path for executables and mode changes`);
+    }
+    if (seen.has(a.path)) throw new Error(`duplicate path: ${a.path}`);
+    seen.add(a.path);
+    return { path: a.path, contents: a.contents };
+  });
+  const normDeletions = deletions.map((p, i) => {
+    requireRepoPath(p, `deletions[${i}]`);
+    if (seen.has(p)) throw new Error(`duplicate path: ${p}`);
+    seen.add(p);
+    return { path: p };
+  });
+  return { additions: normAdditions, deletions: normDeletions };
+}
+
+const CREATE_COMMIT_MUTATION =
+  "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid url } ref { name } } }";
+
+async function toolCreateCommit(env, args) {
+  const { repo, branch, message_headline, message_body, expected_head_oid } = args || {};
+  requireAllowedRepo(env, repo);
+  requireBranchName(branch, "branch");
+  requireShortText(message_headline, "message_headline", 255);
+  if (message_body !== undefined && (typeof message_body !== "string" || message_body.length > 60000)) {
+    throw new Error("message_body must be a string of at most 60000 chars");
+  }
+  // Co-Authored-By は申告から道具側が生成する。呼び出し側がメッセージに
+  // 書いた同種の行は、申告との食い違いを防ぐため拒否する。
+  if (hasCoAuthorLine(message_headline) || hasCoAuthorLine(message_body)) {
+    throw new Error("message must not contain Co-Authored-By lines; they are generated from involved_ais");
+  }
+  if (typeof expected_head_oid !== "string" || !/^[0-9a-fA-F]{40}$/.test(expected_head_oid)) {
+    throw new Error("expected_head_oid must be a 40-char hex commit OID");
+  }
+  const decl = requireCommitDeclaration(args);
+  const changes = requireFileChanges(args || {});
+  const repoData = await getFromGitHub(env, `/repos/${repo}`, "repo lookup");
+  if (typeof repoData.default_branch !== "string" || repoData.default_branch.length === 0) throw new Error("could not determine the default branch");
+  if (branch === repoData.default_branch) throw new Error("commits to the default branch are not allowed; use a working branch");
+  const botIdentity = await getBotIdentity(env);
+  const message = commitMessageParts(message_headline, message_body, decl, botIdentity);
+  const variables = {
+    input: {
+      // CreateCommitOnBranchInput の形: repositoryNameWithOwner は
+      // branch (CommittableBranch) の中に入れる (公式スキーマどおり)。
+      branch: { repositoryNameWithOwner: repo, branchName: branch },
+      expectedHeadOid: expected_head_oid,
+      message,
+      fileChanges: changes,
+    },
+  };
+  const data = await graphqlToGitHub(env, CREATE_COMMIT_MUTATION, variables, "commit creation");
+  const commit = data && data.createCommitOnBranch && data.createCommitOnBranch.commit;
+  // 返却された OID がコミット OID の形式 (40 桁の 16 進文字列) であること
+  // まで検証する。欠落や形式不正の応答は、作成されたかどうか判断できない
+  // ため、結果不明として扱う (成功扱いにはしない)。
+  if (!commit || typeof commit.oid !== "string" || !/^[0-9a-fA-F]{40}$/.test(commit.oid)) throw new Error("github commit creation: the request was sent but the outcome is unknown (the response did not include a valid commit oid); it may already have been created, so check before retrying");
+  const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "muse", tool: "github_create_commit", repo, branch, commit_oid: commit.oid, url: commit.url, task_id: decl.task_id, implemented_by: decl.implemented_by, involved_ais: decl.involved_ais, expected_head_oid };
+  await writeAudit(env, audit, commit.oid);
+  return { oid: commit.oid, url: commit.url, branch };
+}
+
+async function getRefShaOrNull(env, repo, branch) {
+  const token = await getInstallationToken(env);
+  // ブランチ名は URL のパスに埋めるため、セグメントごとにエンコードする
+  // (# や % を含む名前をそのまま入れると、別のブランチを参照してしまう)。
+  const encodedBranch = branch.split("/").map(encodeURIComponent).join("/");
+  const res = await fetch(`https://api.github.com/repos/${repo}/git/ref/heads/${encodedBranch}`, {
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp" },
+  });
+  if (res.status === 404) return null;
+  const data = await res.json();
+  if (!res.ok) throw new Error(`github ref lookup failed: ${res.status} ${JSON.stringify(data).slice(0, 300)}`);
+  return data && data.object && typeof data.object.sha === "string" ? data.object.sha : null;
+}
+
+async function toolCreateBranch(env, args) {
+  const { repo, branch, from_ref } = args || {};
+  requireAllowedRepo(env, repo);
+  requireBranchName(branch, "branch");
+  requireShortText(args && args.task_id, "task_id", 128);
+  let sha;
+  if (typeof from_ref === "string" && /^[0-9a-fA-F]{40}$/.test(from_ref)) {
+    sha = from_ref;
+  } else {
+    requireBranchName(from_ref, "from_ref");
+    sha = await getRefShaOrNull(env, repo, from_ref);
+    if (!sha) throw new Error(`from_ref branch not found: ${from_ref}`);
+  }
+  const repoData = await getFromGitHub(env, `/repos/${repo}`, "repo lookup");
+  if (typeof repoData.default_branch !== "string" || repoData.default_branch.length === 0) throw new Error("could not determine the default branch");
+  if (branch === repoData.default_branch) throw new Error("branch must not be the default branch");
+  const existing = await getRefShaOrNull(env, repo, branch);
+  if (existing) throw new Error(`branch already exists: ${branch}`);
+  const data = await postToGitHub(env, `/repos/${repo}/git/refs`, { ref: `refs/heads/${branch}`, sha }, "branch creation");
+  // 応答の ref と SHA が要求と一致することを確かめる。一致しない応答
+  // (SHA を欠いた 201 {} 等) は、作成されたかどうか判断できないため、
+  // 要求した SHA で補って成功扱いにせず、結果不明として扱う
+  // (github_create_commit の返却 OID 検証と同じ方針)。監査ログにも残さない。
+  if (!data || data.ref !== `refs/heads/${branch}` || !data.object || data.object.sha !== sha) {
+    throw new Error("github branch creation: the request was sent but the outcome is unknown (the response did not confirm the requested ref and sha); it may already have been created, so check before retrying");
+  }
+  const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "muse", tool: "github_create_branch", repo, branch, sha, from_ref, task_id: args.task_id };
+  await writeAudit(env, audit, sha);
+  return { branch, sha, ref: data.ref };
+}
+
 const DECLARATION_PROPERTIES = {
   task_id: { type: "string", description: "task identifier recorded in the footer and the audit log" },
   implemented_by: { type: "string", description: "the AI that implemented the work" },
@@ -286,6 +567,49 @@ const TOOLS = [{
     },
     required: ["repo", "title", "body", "head", "task_id", "implemented_by", "involved_ais"],
   },
+}, {
+  name: "github_create_commit",
+  description: "Create a commit on an existing branch as this agent's GitHub App bot, via the GraphQL createCommitOnBranch mutation. The commit is authored by the bot and signed by GitHub (shown as Verified). repo must be in the Worker's allowlist. Commits to the repository's default branch are rejected (branch names must be unqualified; refs/heads/... spellings are refused), and expected_head_oid (the branch's current head) is required so a moved branch fails instead of being overwritten. File contents are passed base64-encoded in additions (at most 1 MiB per file after decoding); only regular files are supported (executables and mode changes are rejected — use the conventional push path for those). For direct calls the Worker validates only what the request declares: it cannot detect a mode change relative to the branch's current tree, so mode changes must not be routed through this tool (the bundled client detects them by comparing git trees). Co-Authored-By trailers are generated from involved_ais (entries must be in 'Name <email>' form; only the authoring bot itself, matched by its exact name and email, is excluded), and the message must not contain Co-Authored-By lines of its own. task_id and a declaration of all involved AIs are required.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      branch: { type: "string", description: "existing branch to commit on (must not be the default branch)" },
+      message_headline: { type: "string", description: "commit message headline (single line, no Co-Authored-By lines)" },
+      message_body: { type: "string", description: "commit message body (optional, no Co-Authored-By lines; trailers are appended automatically)" },
+      expected_head_oid: { type: "string", description: "the branch's current head commit OID (40 hex chars); the commit fails if the branch has moved" },
+      additions: {
+        type: "array",
+        description: "files to add or update",
+        items: {
+          type: "object",
+          properties: {
+            path: { type: "string", description: "repository-relative path" },
+            contents: { type: "string", description: "file contents, base64-encoded" },
+            mode: { type: "string", description: "optional; only 100644 (regular file) is accepted" },
+          },
+          required: ["path", "contents"],
+        },
+      },
+      deletions: { type: "array", items: { type: "string" }, description: "repository-relative paths to delete" },
+      ...DECLARATION_PROPERTIES,
+      involved_ais: { type: "array", items: { type: "string" }, description: "all AIs involved, including delegates; each entry must be in 'Name <email>' form and becomes a Co-Authored-By trailer" },
+    },
+    required: ["repo", "branch", "message_headline", "task_id", "implemented_by", "involved_ais", "expected_head_oid"],
+  },
+}, {
+  name: "github_create_branch",
+  description: "Create a branch as this agent's GitHub App bot. repo must be in the Worker's allowlist. The branch must not already exist and must not be the repository's default branch. from_ref is a branch name or a full commit OID to point the new branch at. Branch deletion is not supported. task_id is required.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      branch: { type: "string", description: "new branch name" },
+      from_ref: { type: "string", description: "branch name or 40-char commit OID the new branch points at" },
+      task_id: { type: "string", description: "task identifier recorded in the audit log" },
+    },
+    required: ["repo", "branch", "from_ref", "task_id"],
+  },
 }];
 
 function jsonRpcResult(id, result) { return { jsonrpc: "2.0", id, result }; }
@@ -310,6 +634,8 @@ async function handleMcp(env, req) {
       if (name === "github_post_comment") out = await toolPostComment(env, args);
       else if (name === "github_create_issue") out = await toolCreateIssue(env, args);
       else if (name === "github_create_pull_request") out = await toolCreatePullRequest(env, args);
+      else if (name === "github_create_commit") out = await toolCreateCommit(env, args);
+      else if (name === "github_create_branch") out = await toolCreateBranch(env, args);
       else throw new Error(`unknown tool: ${name}`);
       return jsonRpcResult(msg.id, { content: [{ type: "text", text: JSON.stringify(out) }] });
     } catch (e) {

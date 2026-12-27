@@ -140,6 +140,7 @@ await assert.rejects(() => toolCreatePullRequest(env, { repo: "the9ball/.dotfile
 await assert.rejects(() => toolCreatePullRequest(env, { repo: "the9ball/.dotfiles", title: "p", body: "b", head: "feat-x", task_id: "T", implemented_by: "Muse", involved_ais: [" "] }), /involved_ais/);
 await assert.rejects(() => toolCreatePullRequest(env, { repo: "the9ball/.dotfiles", title: "p", body: "b", head: "feat-x", task_id: "T", implemented_by: "Muse", involved_ais: ["Dot"] }), /implemented_by must be included in involved_ais/);
 await assert.rejects(() => toolCreatePullRequest(env, { repo: "the9ball/.dotfiles", title: "p", body: "b", head: "bad branch", ...DECL }), /head/);
+await assert.rejects(() => toolCreatePullRequest(env, { repo: "the9ball/.dotfiles", title: "p", body: "b", head: "a/../b", ...DECL }), /unqualified branch name/);
 assert.equal(calls.filter((c) => c.url.endsWith("/pulls")).length, 0, "no pulls POST on rejection");
 console.log("create pull request rejection PASS");
 
