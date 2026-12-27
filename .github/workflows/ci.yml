@@ -79,10 +79,9 @@ jobs:
           tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
           /tmp/gitleaks git --redact .
 
-  # Gate job for the ruleset's required status check: the required check
-  # name stays fixed on this job, so adding CI jobs only means extending
-  # the needs list here. It runs only when an upstream job failed, and a
-  # skipped required check counts as satisfied.
+  # Required-check gate: with if: failure() it runs only when an upstream
+  # job failed, and exit 1 fails it immediately (extra CI time ~zero).
+  # When it is skipped instead, the check counts as passed.
   pr_approved:
     if: ${{ failure() }}
     needs: [check]
