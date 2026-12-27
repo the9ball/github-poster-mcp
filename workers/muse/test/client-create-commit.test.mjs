@@ -118,6 +118,32 @@ writeFileSync(join(dir, "a.txt"), "dirty working tree\n"); // コミット後に
   console.log("client branch name rejection PASS");
 }
 
+// ---- UTF-8 として不正なファイル名は、別の名前で送らず送信前に止める ----
+{
+  // 日本語など、正しい UTF-8 の名前は従来どおり通る
+  const d = makeRepo();
+  writeFileSync(join(d, "a.txt"), "base\n");
+  const b = commitAll(d, "base");
+  writeFileSync(join(d, "日本語.txt"), "jp\n");
+  const c = commitAll(d, "add japanese-named file");
+  const r = runClient(d, { ...BASE_JOB, commit: c, expected_base_oid: b });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.stdout.includes("add: 日本語.txt"), r.stdout);
+
+  // 不正なバイト列 (0xff) を含む名前は、文字列変換で置換文字に化けて
+  // 別の名前になるため、送信前に止める
+  const d2 = makeRepo();
+  writeFileSync(join(d2, "a.txt"), "base\n");
+  const b2 = commitAll(d2, "base");
+  const badPath = Buffer.concat([Buffer.from(`${d2}/bad`), Buffer.from([0xff]), Buffer.from(".txt")]);
+  writeFileSync(badPath, "bad name\n");
+  const c2 = commitAll(d2, "add invalid-utf8-named file");
+  const r2 = runClient(d2, { ...BASE_JOB, commit: c2, expected_base_oid: b2 });
+  assert.notEqual(r2.status, 0);
+  assert.ok(r2.stderr.includes("file names must be valid UTF-8"), r2.stderr);
+  console.log("client invalid UTF-8 filename rejection PASS");
+}
+
 // ---- マージコミット (親が 2 つ) は対象外 ----
 {
   const d = makeRepo();

@@ -104,7 +104,11 @@ if (parentLine[1].toLowerCase() !== baseOid) {
 
 // ---- 変更の導出: 親とコミットの tree の差分だけを送る ----
 const MAX_FILE_BYTES = 1024 * 1024;
-const diffOut = git(["diff-tree", "-r", "--no-renames", "--no-commit-id", "-z", baseOid, commitOid]).toString("utf8");
+const diffBytes = git(["diff-tree", "-r", "--no-renames", "--no-commit-id", "-z", baseOid, commitOid]);
+// ファイル名が UTF-8 として不正だと、文字列への変換で置換文字に化けて
+// 別の名前で送られてしまう。変換して元に戻らない場合は送信前に止める。
+const diffOut = diffBytes.toString("utf8");
+if (!Buffer.from(diffOut, "utf8").equals(diffBytes)) fail("file names must be valid UTF-8");
 const tokens = diffOut.split("\0");
 const additions = [];
 const deletions = [];
