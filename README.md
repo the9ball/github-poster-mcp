@@ -12,13 +12,44 @@
   GitHub の秘密鍵は PKCS#1 形式で配布されるため、WebCrypto 用に PKCS#8 へ変換する
   ロジックを内蔵 (workers/muse/test/keyconv.test.mjs で検証済み)。
 - ガード: 投稿先リポジトリは ALLOWED_REPOS の allowlist 制。Muse 用 Worker のツールは
-  コメント投稿と Issue / PR 作成のみで、マージ・auto-merge・ブランチ操作は含まない。
+  コメント投稿、Issue / PR 作成、bot 名義コミット、ブランチ作成のみで、マージ・
+  auto-merge・ブランチ削除は含まない。
   作成系ツールは task_id と関与したすべての AI の申告 (implemented_by / involved_ais) が
   必須で、本文末尾に固定書式フッターを自動付与する。申告は空白のみの値を拒否し、
   implemented_by が involved_ais に含まれることまで検証する (道具側での補完はしない)。
   PR 作成は常に Draft (draft: true 固定) で、Ready な PR は作成しない。
+- bot 名義コミット (github_create_commit): GraphQL の createCommitOnBranch で作る。
+  作者は App の bot で、署名は GitHub が付け Verified 表示になる。デフォルトブランチ
+  へのコミットは拒否し、expected_head_oid (ブランチの現在の先端) が必須なので、
+  先端が動いていたら上書きせず失敗する。Co-Authored-By トレーラーは申告
+  (involved_ais、「名前 <メールアドレス>」形式) から道具側が生成し、author の bot
+  本人は除く。呼び出し側がメッセージに Co-Authored-By 行を書いた場合は拒否する。
+  ファイルモードの指定項目がないため、通常ファイル以外 (実行権限付きファイルの
+  追加やモード変更) は拒否し、その場合は従来の push 経路を使う。コミットの追加
+  しかできないので、履歴の整理は追加コミット + マージ時の squash で行う。
+  ブランチ作成 (github_create_branch) は、既存ブランチにしか書けない
+  createCommitOnBranch の前提として用意したもので、作成のみ (削除は含まない)。
 - 監査ログ: 依頼元・repo・番号・コメント ID・task_id・時刻のメタデータのみ (本文なし)。
   AUDIT KV binding があれば永続化、なければ console ログ。
+
+## コミット用クライアントスクリプト
+
+コミットではファイルの全文を送る必要があるため、AI が内容を引数に書き写す
+方式は採らない。`workers/muse/client/create-commit.mjs` (依存なしの Node) が、
+ローカルのチェックアウトからファイルのバイト列を直接読んで Base64 化し、
+ブランチの現在の先端を GitHub API で取得して github_create_commit を呼ぶ。
+実行ビット付きファイル・シンボリックリンク・存在しない path があれば中止する。
+
+```
+POSTER_MCP_URL=<Worker の /mcp URL> POSTER_AGENT_TOKEN=<トークン> \
+  node workers/muse/client/create-commit.mjs \
+    --dir <チェックアウトのパス> --job <ジョブ JSON のパス> [--dry-run]
+```
+
+ジョブ JSON には repo / branch / メッセージ / 申告 / 対象 path の一覧を書く。
+`--dry-run` では送信せず、送信内容の要約だけを表示する。MCP エンドポイントと
+トークンは環境変数でのみ受け取る (プライベートリポジトリの先端取得には
+GITHUB_TOKEN も使える)。
 
 ## ユーザー操作が必要な手順 (順番どおり)
 
