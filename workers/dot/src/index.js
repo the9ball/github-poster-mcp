@@ -170,7 +170,7 @@ async function handleMcp(env, req, props) {
     return jsonRpcResult(msg.id, {
       protocolVersion: "2025-03-26",
       capabilities: { tools: {} },
-      serverInfo: { name: "github-poster-mcp", version: "0.2.0" },
+      serverInfo: { name: "github-poster-mcp", version: "0.2.1" },
     });
   }
   if (msg.method === "ping") return jsonRpcResult(msg.id, {});
