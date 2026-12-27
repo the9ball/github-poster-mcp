@@ -348,4 +348,37 @@ await assert.rejects(() => toolCreateBranch(env, { repo: "the9ball/.dotfiles", b
 assert.equal(calls.length, 0, "no GitHub request at all on dot-segment rejection");
 console.log("branch dot-segment rejection PASS");
 
+// ---- ブランチ作成: 応答が要求と一致しない場合は結果不明 (成功扱いにしない) ----
+// 201 でも応答に SHA が無い (201 {}) 場合や、ref / SHA が要求と違う場合は、
+// 要求した SHA で補って成功にせず、結果不明として扱う。
+globalThis.fetch = async (url, opts = {}) => {
+  if ((opts.method || "GET") === "POST" && url.endsWith("/git/refs")) return jsonResponse(201, {});
+  return defaultFetch(url, opts);
+};
+await assert.rejects(
+  () => toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "unknown-branch", from_ref: HEAD, task_id: "T" }),
+  /outcome is unknown.*check before retrying/);
+globalThis.fetch = async (url, opts = {}) => {
+  if ((opts.method || "GET") === "POST" && url.endsWith("/git/refs")) {
+    const payload = JSON.parse(opts.body);
+    return jsonResponse(201, { ref: payload.ref, object: { sha: NEW_OID } });
+  }
+  return defaultFetch(url, opts);
+};
+await assert.rejects(
+  () => toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "mismatch-branch", from_ref: HEAD, task_id: "T" }),
+  /outcome is unknown.*check before retrying/);
+globalThis.fetch = async (url, opts = {}) => {
+  if ((opts.method || "GET") === "POST" && url.endsWith("/git/refs")) {
+    const payload = JSON.parse(opts.body);
+    return jsonResponse(201, { ref: "refs/heads/other-branch", object: { sha: payload.sha } });
+  }
+  return defaultFetch(url, opts);
+};
+await assert.rejects(
+  () => toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "wrong-ref-branch", from_ref: HEAD, task_id: "T" }),
+  /outcome is unknown.*check before retrying/);
+globalThis.fetch = defaultFetch;
+console.log("create branch unknown outcome PASS");
+
 console.log("commit-tools test PASS (all)");

@@ -508,10 +508,16 @@ async function toolCreateBranch(env, args) {
   const existing = await getRefShaOrNull(env, repo, branch);
   if (existing) throw new Error(`branch already exists: ${branch}`);
   const data = await postToGitHub(env, `/repos/${repo}/git/refs`, { ref: `refs/heads/${branch}`, sha }, "branch creation");
-  const createdSha = data && data.object && typeof data.object.sha === "string" ? data.object.sha : sha;
-  const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "muse", tool: "github_create_branch", repo, branch, sha: createdSha, from_ref, task_id: args.task_id };
-  await writeAudit(env, audit, createdSha);
-  return { branch, sha: createdSha, ref: data && data.ref };
+  // 応答の ref と SHA が要求と一致することを確かめる。一致しない応答
+  // (SHA を欠いた 201 {} 等) は、作成されたかどうか判断できないため、
+  // 要求した SHA で補って成功扱いにせず、結果不明として扱う
+  // (github_create_commit の返却 OID 検証と同じ方針)。監査ログにも残さない。
+  if (!data || data.ref !== `refs/heads/${branch}` || !data.object || data.object.sha !== sha) {
+    throw new Error("github branch creation: the request was sent but the outcome is unknown (the response did not confirm the requested ref and sha); it may already have been created, so check before retrying");
+  }
+  const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "muse", tool: "github_create_branch", repo, branch, sha, from_ref, task_id: args.task_id };
+  await writeAudit(env, audit, sha);
+  return { branch, sha, ref: data.ref };
 }
 
 const DECLARATION_PROPERTIES = {
