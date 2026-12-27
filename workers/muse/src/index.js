@@ -94,7 +94,7 @@ function requireAllowedRepo(env, repo) {
 }
 
 function requireShortText(value, name, max) {
-  if (typeof value !== "string" || value.length === 0 || value.length > max || /[\r\n]/.test(value)) {
+  if (typeof value !== "string" || value.length === 0 || value.trim().length === 0 || value.length > max || /[\r\n]/.test(value)) {
     throw new Error(`${name} must be a single-line string of 1..${max} chars`);
   }
 }
@@ -125,6 +125,11 @@ function requireDeclaration(args) {
     throw new Error("involved_ais must be an array of 1..20 entries");
   }
   for (const ai of involved_ais) requireShortText(ai, "involved_ais entry", 200);
+  // 申告の欠落防止: 実装者は関与した AI の一覧に含まれていなければならない。
+  // 含まれるかの照合は前後の空白を除いた完全一致とし、道具側で申告を書き換え (補完) はしない。
+  if (!involved_ais.some((ai) => ai.trim() === implemented_by.trim())) {
+    throw new Error("implemented_by must be included in involved_ais");
+  }
   return { task_id, implemented_by, involved_ais };
 }
 
@@ -215,7 +220,8 @@ async function toolCreatePullRequest(env, args) {
     if (typeof repoData.default_branch !== "string" || repoData.default_branch.length === 0) throw new Error("could not determine the default branch");
     baseBranch = repoData.default_branch;
   }
-  const data = await postToGitHub(env, `/repos/${repo}/pulls`, { title, body: withFooter(body, decl), head, base: baseBranch }, "pull request creation");
+  // PR は常に Draft で作成する (draft: true 固定)。Ready な PR の作成はこのツールでは行わない。
+  const data = await postToGitHub(env, `/repos/${repo}/pulls`, { title, body: withFooter(body, decl), head, base: baseBranch, draft: true }, "pull request creation");
   const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "muse", tool: "github_create_pull_request", repo, number: data.number, pr_id: data.id, url: data.html_url, task_id: decl.task_id, implemented_by: decl.implemented_by, involved_ais: decl.involved_ais, head, base: baseBranch };
   await writeAudit(env, audit, data.id);
   return { id: data.id, number: data.number, url: data.html_url, user: data.user && data.user.login, head: data.head && data.head.ref, base: data.base && data.base.ref };
@@ -255,7 +261,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_create_pull_request",
-  description: "Create a GitHub pull request as this agent's GitHub App bot. repo must be in the Worker's allowlist. base defaults to the repository's default branch. task_id and a declaration of all involved AIs are required; the tool appends them to the body as a fixed-format footer. This tool never merges, enables auto-merge, or creates/deletes branches.",
+  description: "Create a GitHub pull request as this agent's GitHub App bot. The pull request is always created as a draft (draft: true is fixed); this tool cannot create a ready-for-review pull request. repo must be in the Worker's allowlist. base defaults to the repository's default branch. task_id and a declaration of all involved AIs are required; the tool appends them to the body as a fixed-format footer. This tool never merges, enables auto-merge, or creates/deletes branches.",
   inputSchema: {
     type: "object",
     properties: {

@@ -66,6 +66,12 @@ assert.throws(() => requireDeclaration({ task_id: "T", implemented_by: "Muse" })
 assert.throws(() => requireDeclaration({ task_id: "T", implemented_by: "Muse", involved_ais: [] }), /involved_ais/);
 assert.throws(() => requireDeclaration({ task_id: "T", implemented_by: "Muse", involved_ais: "Muse" }), /involved_ais/);
 assert.throws(() => requireDeclaration({ task_id: "T\nX", implemented_by: "Muse", involved_ais: ["Muse"] }), /task_id/);
+// 空白のみの値は実質空として拒否する
+assert.throws(() => requireDeclaration({ task_id: "   ", implemented_by: "Muse", involved_ais: ["Muse"] }), /task_id/);
+assert.throws(() => requireDeclaration({ task_id: "T", implemented_by: "  ", involved_ais: ["Muse"] }), /implemented_by/);
+assert.throws(() => requireDeclaration({ task_id: "T", implemented_by: "Muse", involved_ais: [" "] }), /involved_ais/);
+// 実装者が involved_ais に含まれない場合は拒否する (自動補完はしない)
+assert.throws(() => requireDeclaration({ task_id: "T", implemented_by: "Muse", involved_ais: ["Dot"] }), /implemented_by must be included in involved_ais/);
 assert.deepEqual(requireDeclaration(DECL), DECL);
 console.log("declaration validation PASS");
 
@@ -85,6 +91,7 @@ console.log("create issue PASS");
 calls.length = 0;
 await assert.rejects(() => toolCreateIssue(env, { repo: "the9ball/sandbox", title: "t", body: "b", ...DECL }), /allowlist/);
 await assert.rejects(() => toolCreateIssue(env, { repo: "the9ball/.dotfiles", title: "t", body: "b", implemented_by: "Muse", involved_ais: ["Muse"] }), /task_id/);
+await assert.rejects(() => toolCreateIssue(env, { repo: "the9ball/.dotfiles", title: "t", body: "b", task_id: " ", implemented_by: "Muse", involved_ais: ["Muse"] }), /task_id/);
 await assert.rejects(() => toolCreateIssue(env, { repo: "the9ball/.dotfiles", title: "", body: "b", ...DECL }), /title/);
 assert.equal(calls.filter((c) => c.url.endsWith("/issues")).length, 0, "no issue POST on rejection");
 console.log("create issue rejection PASS");
@@ -96,6 +103,7 @@ assert.equal(pr.number, 7);
 const prPayload = JSON.parse(calls.find((c) => c.url.endsWith("/pulls")).opts.body);
 assert.equal(prPayload.head, "feat-x");
 assert.equal(prPayload.base, "main");
+assert.equal(prPayload.draft, true);
 assert.equal(prPayload.body, "pb" + expectedFooter);
 console.log("create pull request (explicit base) PASS");
 
@@ -103,13 +111,17 @@ console.log("create pull request (explicit base) PASS");
 calls.length = 0;
 await toolCreatePullRequest(env, { repo: "the9ball/.dotfiles", title: "p", body: "pb", head: "feat-x", ...DECL });
 assert.ok(calls.some((c) => c.url.endsWith("/repos/the9ball/.dotfiles") && (c.opts.method || "GET") === "GET"), "repo lookup called");
-assert.equal(JSON.parse(calls.find((c) => c.url.endsWith("/pulls")).opts.body).base, "main");
+const defaultBasePayload = JSON.parse(calls.find((c) => c.url.endsWith("/pulls")).opts.body);
+assert.equal(defaultBasePayload.base, "main");
+assert.equal(defaultBasePayload.draft, true);
 console.log("create pull request (default base) PASS");
 
 // ---- PR 作成: 拒否系 ----
 calls.length = 0;
 await assert.rejects(() => toolCreatePullRequest(env, { repo: "the9ball/sandbox", title: "p", body: "b", head: "feat-x", ...DECL }), /allowlist/);
 await assert.rejects(() => toolCreatePullRequest(env, { repo: "the9ball/.dotfiles", title: "p", body: "b", head: "feat-x", task_id: "T", implemented_by: "Muse", involved_ais: [] }), /involved_ais/);
+await assert.rejects(() => toolCreatePullRequest(env, { repo: "the9ball/.dotfiles", title: "p", body: "b", head: "feat-x", task_id: "T", implemented_by: "Muse", involved_ais: [" "] }), /involved_ais/);
+await assert.rejects(() => toolCreatePullRequest(env, { repo: "the9ball/.dotfiles", title: "p", body: "b", head: "feat-x", task_id: "T", implemented_by: "Muse", involved_ais: ["Dot"] }), /implemented_by must be included in involved_ais/);
 await assert.rejects(() => toolCreatePullRequest(env, { repo: "the9ball/.dotfiles", title: "p", body: "b", head: "bad branch", ...DECL }), /head/);
 assert.equal(calls.filter((c) => c.url.endsWith("/pulls")).length, 0, "no pulls POST on rejection");
 console.log("create pull request rejection PASS");

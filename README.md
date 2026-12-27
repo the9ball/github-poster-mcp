@@ -14,7 +14,9 @@
 - ガード: 投稿先リポジトリは ALLOWED_REPOS の allowlist 制。Muse 用 Worker のツールは
   コメント投稿と Issue / PR 作成のみで、マージ・auto-merge・ブランチ操作は含まない。
   作成系ツールは task_id と関与したすべての AI の申告 (implemented_by / involved_ais) が
-  必須で、本文末尾に固定書式フッターを自動付与する。
+  必須で、本文末尾に固定書式フッターを自動付与する。申告は空白のみの値を拒否し、
+  implemented_by が involved_ais に含まれることまで検証する (道具側での補完はしない)。
+  PR 作成は常に Draft (draft: true 固定) で、Ready な PR は作成しない。
 - 監査ログ: 依頼元・repo・番号・コメント ID・task_id・時刻のメタデータのみ (本文なし)。
   AUDIT KV binding があれば永続化、なければ console ログ。
 
