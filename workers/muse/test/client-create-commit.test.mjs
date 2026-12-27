@@ -229,6 +229,22 @@ function stubEnv(port) {
   console.log("client send via stub PASS");
 }
 
+// ---- # を含むブランチ名は URL エンコードして先端を引く ----
+{
+  const { server, requests, port } = await startStub({ remoteSha: base });
+  try {
+    const r = await runClientAsync(dir, { ...BASE_JOB, branch: "feat#x", commit: child, expected_base_oid: base }, { env: stubEnv(port) });
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(r.stdout.includes("created:"), r.stdout);
+    const refReq = requests.find((q) => q.url.startsWith("/repos/"));
+    assert.ok(refReq, "ref lookup was called");
+    assert.ok(refReq.url.includes("/git/ref/heads/feat%23x"), refReq.url);
+  } finally {
+    server.close();
+  }
+  console.log("client encoded branch lookup PASS");
+}
+
 // ---- リモート先端が基点と違う場合は、MCP を呼ぶ前に止まる ----
 {
   const { server, requests, port } = await startStub({ remoteSha: child });

@@ -223,10 +223,14 @@ async function postToGitHub(env, path, payload, what) {
 // 確定した拒否と結果不明は区別する:
 // - data キー自体がない errors 応答は、実行前に拒否された (検証エラー等)
 //   確定した失敗として扱う。
-// - data が null で errors がある場合や、data と errors が同時にある場合は、
-//   作成されたかどうかを応答だけでは判断できないため結果不明として扱う
-//   (data がある場合は呼び出し側の検証に委ねる)。
-// - data の欠落した応答も結果不明として扱う。
+// - data の各フィールドがすべて null で errors がある応答は、mutation が
+//   実行時に拒否された確定した失敗 (先端の移動 STALE_DATA、権限不足、
+//   ruleset 違反、存在しないパスの削除など) として扱い、理由 (errors) を
+//   残す。mutation の結果が null である以上、作成は行われていない。
+// - data が null で errors がある場合と、data の欠落した応答は、作成された
+//   かどうかを応答だけでは判断できないため結果不明として扱う。
+// - data と errors が同時にある場合でも、mutation の結果が返っていれば
+//   作成は成立しており、呼び出し側の検証に委ねる。
 async function graphqlToGitHub(env, query, variables, what) {
   const token = await getInstallationToken(env);
   let res, data;
@@ -253,6 +257,12 @@ async function graphqlToGitHub(env, query, variables, what) {
     }
     if (payload === null) {
       throw new Error(`github ${what}: the request was sent but the outcome is unknown (${messages}); it may already have been created, so check before retrying`);
+    }
+    if (typeof payload === "object" && Object.values(payload).every((v) => v === null)) {
+      // data の各フィールドがすべて null の応答は、mutation が実行時に
+      // 拒否された確定した失敗 (理由は errors にある)。結果が null で
+      // ある以上作成は行われていないので、結果不明とはせず理由を残す。
+      throw new Error(`github ${what} failed: ${messages}`);
     }
     return payload;
   }
@@ -451,7 +461,10 @@ async function toolCreateCommit(env, args) {
 
 async function getRefShaOrNull(env, repo, branch) {
   const token = await getInstallationToken(env);
-  const res = await fetch(`https://api.github.com/repos/${repo}/git/ref/heads/${branch}`, {
+  // ブランチ名は URL のパスに埋めるため、セグメントごとにエンコードする
+  // (# や % を含む名前をそのまま入れると、別のブランチを参照してしまう)。
+  const encodedBranch = branch.split("/").map(encodeURIComponent).join("/");
+  const res = await fetch(`https://api.github.com/repos/${repo}/git/ref/heads/${encodedBranch}`, {
     headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp" },
   });
   if (res.status === 404) return null;

@@ -135,7 +135,10 @@ const ghHeaders = { Accept: "application/vnd.github+json", "User-Agent": "github
 if (process.env.GITHUB_TOKEN) ghHeaders.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
 let remoteHead = null;
 try {
-  const res = await fetch(`${apiBase}/repos/${job.repo}/git/ref/heads/${job.branch}`, { headers: ghHeaders });
+  // ブランチ名は URL のパスに埋めるため、セグメントごとにエンコードする
+  // (# や % を含む名前をそのまま入れると、別のブランチを参照してしまう)。
+  const encodedBranch = job.branch.split("/").map(encodeURIComponent).join("/");
+  const res = await fetch(`${apiBase}/repos/${job.repo}/git/ref/heads/${encodedBranch}`, { headers: ghHeaders });
   if (res.ok) {
     const d = await res.json();
     if (d && d.object && typeof d.object.sha === "string") remoteHead = d.object.sha.toLowerCase();

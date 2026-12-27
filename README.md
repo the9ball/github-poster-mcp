@@ -14,9 +14,12 @@
 - ガード: 投稿先リポジトリは ALLOWED_REPOS の allowlist 制。Muse 用 Worker のツールは
   コメント投稿、Issue / PR 作成、bot 名義コミット、ブランチ作成のみで、マージ・
   auto-merge・ブランチ削除は含まない。
-  作成系ツールは task_id と関与したすべての AI の申告 (implemented_by / involved_ais) が
-  必須で、本文末尾に固定書式フッターを自動付与する。申告は空白のみの値を拒否し、
-  implemented_by が involved_ais に含まれることまで検証する (道具側での補完はしない)。
+  作成系ツールのうち Issue / PR 作成は task_id と関与したすべての AI の申告
+  (implemented_by / involved_ais) が必須で、本文末尾に固定書式フッターを自動
+  付与する。申告は空白のみの値を拒否し、implemented_by が involved_ais に
+  含まれることまで検証する (道具側での補完はしない)。bot 名義コミットも同じ
+  申告が必須だが、フッターではなく申告から Co-Authored-By トレーラーを生成
+  する (後述)。ブランチ作成は task_id のみ必須で、申告とフッターはない。
   PR 作成は常に Draft (draft: true 固定) で、Ready な PR は作成しない。
 - bot 名義コミット (github_create_commit): GraphQL の createCommitOnBranch で作る。
   作者は App の bot で、署名は GitHub が付け Verified 表示になる。デフォルトブランチ

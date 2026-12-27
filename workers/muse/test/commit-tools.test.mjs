@@ -49,6 +49,8 @@ const defaultFetch = async (url, opts = {}) => {
   if (url.includes("/git/ref/heads/") && method === "GET") {
     if (url.endsWith("/git/ref/heads/main")) return jsonResponse(200, { ref: "refs/heads/main", object: { sha: HEAD } });
     if (url.endsWith("/git/ref/heads/exists")) return jsonResponse(200, { ref: "refs/heads/exists", object: { sha: HEAD } });
+    if (url.endsWith("/git/ref/heads/feature%23reviewed")) return jsonResponse(200, { ref: "refs/heads/feature#reviewed", object: { sha: HEAD } });
+    if (url.endsWith("/git/ref/heads/pct%25name")) return jsonResponse(200, { ref: "refs/heads/pct%name", object: { sha: HEAD } });
     return jsonResponse(404, { message: "Not Found" });
   }
   if (url.endsWith("/git/refs") && method === "POST") {
@@ -217,12 +219,27 @@ globalThis.fetch = async (url, opts = {}) => {
   return defaultFetch(url, opts);
 };
 await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS), /outcome is unknown.*check before retrying/);
-// data と errors が同時にある場合も、mutation の結果が null なら結果不明
+// data の各フィールドがすべて null で errors がある応答は、mutation が
+// 実行時に拒否された確定した失敗。理由 (errors) がエラーに残り、結果不明の
+// 文言は付けない (結果が null である以上、コミットは作られていない)
 globalThis.fetch = async (url, opts = {}) => {
   if (url === "https://api.github.com/graphql") return jsonResponse(200, { data: { createCommitOnBranch: null }, errors: [{ message: "timed out" }] });
   return defaultFetch(url, opts);
 };
-await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS), /outcome is unknown.*check before retrying/);
+await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS),
+  (e) => { assert.ok(e.message.includes("timed out"), "the GraphQL error reason is preserved"); assert.ok(!e.message.includes("check before retrying")); return true; });
+// STALE_DATA の形 (先端が動いていた場合の拒否) でも、理由がエラーに残る
+globalThis.fetch = async (url, opts = {}) => {
+  if (url === "https://api.github.com/graphql") {
+    return jsonResponse(200, {
+      data: { createCommitOnBranch: null },
+      errors: [{ message: "The current head of the branch is not the expected head", type: "STALE_DATA", extensions: { code: "STALE_DATA" } }],
+    });
+  }
+  return defaultFetch(url, opts);
+};
+await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS),
+  (e) => { assert.ok(e.message.includes("not the expected head"), "the STALE_DATA reason is preserved"); assert.ok(!e.message.includes("check before retrying")); return true; });
 // data の欠落した応答も結果不明
 globalThis.fetch = async (url, opts = {}) => {
   if (url === "https://api.github.com/graphql") return jsonResponse(200, {});
@@ -264,6 +281,17 @@ assert.deepEqual(JSON.parse(refPost.opts.body), { ref: "refs/heads/new-branch", 
 const br2 = await toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "oid-branch", from_ref: HEAD, task_id: "TASK-1" });
 assert.equal(br2.sha, HEAD);
 console.log("create branch PASS");
+
+// ---- ブランチ名の URL エンコード: # や % を含む名前はエンコードして引く ----
+calls.length = 0;
+const brHash = await toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "from-hash", from_ref: "feature#reviewed", task_id: "TASK-1" });
+assert.equal(brHash.sha, HEAD);
+assert.ok(calls.some((c) => c.url.endsWith("/git/ref/heads/feature%23reviewed")), "lookup URL is percent-encoded");
+assert.ok(!calls.some((c) => c.url.includes("feature#reviewed")), "a raw # never reaches the request URL");
+const brPct = await toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "from-pct", from_ref: "pct%name", task_id: "TASK-1" });
+assert.equal(brPct.sha, HEAD);
+assert.ok(calls.some((c) => c.url.endsWith("/git/ref/heads/pct%25name")), "% is encoded as %25");
+console.log("branch name URL encoding PASS");
 
 // ---- ブランチ作成: 拒否系 (refs 作成へは投げない) ----
 calls.length = 0;
