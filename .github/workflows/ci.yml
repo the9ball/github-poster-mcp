@@ -79,13 +79,19 @@ jobs:
           tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
           /tmp/gitleaks git --redact .
 
-  # Required-check gate: with if: failure() it runs only when an upstream
-  # job failed, and exit 1 fails it immediately (extra CI time ~zero).
-  # When it is skipped instead, the check counts as passed.
-  pr_approved:
-    if: ${{ failure() }}
+  # Required-check gate: always runs after the upstream jobs and succeeds
+  # only when every upstream result is "success"; skipped or cancelled
+  # results fail it. Point the ruleset's required status check at this job:
+  # when CI jobs are added, only the needs list here needs updating.
+  ci-required:
+    if: ${{ always() }}
     needs: [check]
-    runs-on: ubuntu-slim
-    timeout-minutes: 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
     steps:
-      - run: exit 1
+      # skipped and cancelled results must fail.
+      - name: Require successful checks
+        env:
+          JOB_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          printf '%s\n' "$JOB_RESULTS" | jq --exit-status 'length > 0 and all(.[]; .result == "success")'
