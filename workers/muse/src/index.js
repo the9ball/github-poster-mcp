@@ -1,11 +1,14 @@
 // github-poster-mcp: 投稿専用 MCP Worker (PoC)
 // エージェントは Bearer トークンで認証し、MCP tools/call 経由で GitHub への
-// コメント投稿・Issue / PR 作成・bot 名義コミット・ブランチ作成と、対応範囲の
-// 照会 (読み取り専用) を依頼する。GitHub App の秘密鍵は Worker の secret にのみ置く。
+// コメント投稿・Issue / PR 作成・bot 名義コミット・ブランチ作成・本文更新・
+// Ready / Draft 切り替え・Issue クローズと、対応範囲の照会 (読み取り専用)
+// を依頼する。GitHub App の秘密鍵は Worker の secret にのみ置く。
 //
-// PoC スコープ: App 1 つ (Muse) / ツール 6 本 (github_post_comment,
+// PoC スコープ: App 1 つ (Muse) / ツール 10 本 (github_post_comment,
 // github_create_issue, github_create_pull_request, github_create_commit,
-// github_create_branch, github_get_capabilities) /
+// github_create_branch, github_update_issue_body,
+// github_update_pull_request_body, github_set_pull_request_draft,
+// github_close_issue, github_get_capabilities) /
 // 対象リポジトリは env.ALLOWED_REPOS (カンマ区切り) の allowlist 制。
 // 作成系ツールは task_id と関与したすべての AI の申告を必須とし、
 // 本文末尾へ固定書式フッターを自動付与する (所有者判断: .dotfiles Issue #511)。
@@ -289,6 +292,30 @@ async function graphqlToGitHub(env, query, variables, what) {
   return payload;
 }
 
+// PATCH 呼び出し。本文更新やクローズのように冪等に近い更新でも、送信後の
+// 結果不明な失敗は「更新済みの可能性があるため再試行前に確認する」旨を
+// 含めて返す (作成系と同じ方針)。呼び出し側は照合 (ハッシュ) や現在の
+// 状態の再確認で安全に再試行できる。
+async function patchToGitHub(env, path, payload, what) {
+  const token = await getInstallationToken(env);
+  let res, data;
+  try {
+    res = await fetch(`https://api.github.com${path}`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp", "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    data = await res.json();
+  } catch (e) {
+    throw new Error(`github ${what}: the request was sent but the outcome is unknown (${e.message}); it may already have been applied, so check before retrying`);
+  }
+  if (!res.ok) {
+    const hint = res.status >= 500 ? "; it may already have been applied, so check before retrying" : "";
+    throw new Error(`github ${what} failed: ${res.status} ${JSON.stringify(data).slice(0, 300)}${hint}`);
+  }
+  return data;
+}
+
 async function getFromGitHub(env, path, what) {
   const token = await getInstallationToken(env);
   const res = await fetch(`https://api.github.com${path}`, {
@@ -521,6 +548,147 @@ async function toolCreateBranch(env, args) {
   return { branch, sha, ref: data.ref };
 }
 
+// ---- 本文更新・Ready / Draft 切り替え・Issue クローズ ----
+// 本文更新は、ほかの更新や全 AI 申告が失われる事故を防ぐため、更新前の
+// 内容との照合を必須にする (.dotfiles Issue #511 の設計条件):
+// - 本文を変える場合は現在の本文の SHA-256 (expected_body_sha256)、
+//   タイトルを変える場合は現在のタイトルの SHA-256
+//   (expected_title_sha256) を渡し、一致しなければ更新しない。
+// - 現在の本文に作成時の申告フッター (FOOTER_MARKER を含む末尾ブロック)
+//   がある場合、新しい本文にも同一のフッターがそのまま残っていなければ
+//   拒否する (フッターの削除・改変はできない)。
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function requireSha256(value, name) {
+  if (typeof value !== "string" || !/^[0-9a-f]{64}$/.test(value)) {
+    throw new Error(`${name} must be a lowercase SHA-256 hex string (64 chars)`);
+  }
+}
+
+// 本文末尾の申告フッターブロック (区切り線から末尾まで) を取り出す。
+// フッターがない本文では null を返す。
+function extractDeclarationFooter(body) {
+  if (typeof body !== "string") return null;
+  const idx = body.indexOf(FOOTER_MARKER);
+  if (idx < 0) return null;
+  const sep = body.lastIndexOf("\n---", idx);
+  let start;
+  if (sep >= 0 && body.slice(sep, idx).trim() === "---") {
+    start = sep + 1; // 区切り線の行頭
+  } else {
+    const nl = body.lastIndexOf("\n", idx);
+    start = nl >= 0 ? nl + 1 : 0; // マーカー行の行頭
+  }
+  return body.slice(start).replace(/\s+$/, "");
+}
+
+async function toolUpdateBody(env, args, kind) {
+  const { repo, number, title, body, task_id } = args || {};
+  requireAllowedRepo(env, repo);
+  if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
+  const hasTitle = title !== undefined;
+  const hasBody = body !== undefined;
+  if (!hasTitle && !hasBody) throw new Error("at least one of title or body is required");
+  if (hasTitle) {
+    requireTitle(title);
+    requireSha256(args.expected_title_sha256, "expected_title_sha256");
+  }
+  if (hasBody) {
+    requireBodyText(body);
+    requireSha256(args.expected_body_sha256, "expected_body_sha256");
+  }
+  const current = await getFromGitHub(env, `/repos/${repo}/issues/${number}`, "issue / pull request lookup");
+  const isPullRequest = !!(current && current.pull_request);
+  if (kind === "issue" && isPullRequest) throw new Error("the target is a pull request; use github_update_pull_request_body");
+  if (kind === "pull_request" && !isPullRequest) throw new Error("the target is an issue; use github_update_issue_body");
+  const currentBody = typeof current.body === "string" ? current.body : "";
+  const currentTitle = typeof current.title === "string" ? current.title : "";
+  if (hasBody && (await sha256Hex(currentBody)) !== args.expected_body_sha256) {
+    throw new Error("body hash mismatch: the current body does not match expected_body_sha256; re-read the current body and retry");
+  }
+  if (hasTitle && (await sha256Hex(currentTitle)) !== args.expected_title_sha256) {
+    throw new Error("title hash mismatch: the current title does not match expected_title_sha256; re-read the current title and retry");
+  }
+  if (hasBody) {
+    const currentFooter = extractDeclarationFooter(currentBody);
+    if (currentFooter !== null && extractDeclarationFooter(body) !== currentFooter) {
+      throw new Error("the AI declaration footer in the current body must be preserved exactly; refusing to update");
+    }
+  }
+  const payload = {};
+  if (hasTitle) payload.title = title;
+  if (hasBody) payload.body = body;
+  const data = await patchToGitHub(env, `/repos/${repo}/issues/${number}`, payload, "body update");
+  const updatedFields = Object.keys(payload);
+  const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "muse", tool: kind === "issue" ? "github_update_issue_body" : "github_update_pull_request_body", repo, number, issue_id: data.id, url: data.html_url, task_id: task_id || null, updated_fields: updatedFields };
+  await writeAudit(env, audit, data.id);
+  return { id: data.id, number: data.number, url: data.html_url, user: data.user && data.user.login, title: data.title, body_sha256: await sha256Hex(typeof data.body === "string" ? data.body : ""), updated_fields: updatedFields };
+}
+
+async function toolUpdateIssueBody(env, args) {
+  return toolUpdateBody(env, args, "issue");
+}
+
+async function toolUpdatePullRequestBody(env, args) {
+  return toolUpdateBody(env, args, "pull_request");
+}
+
+const MARK_READY_MUTATION =
+  "mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { number isDraft url } } }";
+const CONVERT_TO_DRAFT_MUTATION =
+  "mutation($id: ID!) { convertPullRequestToDraft(input: { pullRequestId: $id }) { pullRequest { number isDraft url } } }";
+
+async function toolSetPullRequestDraft(env, args) {
+  const { repo, number, draft, task_id } = args || {};
+  requireAllowedRepo(env, repo);
+  if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
+  if (typeof draft !== "boolean") throw new Error("draft must be a boolean (true: convert to draft, false: mark ready for review)");
+  const pr = await getFromGitHub(env, `/repos/${repo}/pulls/${number}`, "pull request lookup");
+  if (!pr || typeof pr.node_id !== "string" || pr.node_id.length === 0) throw new Error("could not determine the pull request node id");
+  if (typeof pr.draft !== "boolean") throw new Error("could not determine the pull request draft state");
+  if (pr.draft === draft) {
+    // 既に目的の状態なら何もしない (冪等)。監査ログも書かない。
+    return { id: pr.id, number: pr.number, url: pr.html_url, draft: pr.draft, changed: false };
+  }
+  const data = await graphqlToGitHub(
+    env,
+    draft ? CONVERT_TO_DRAFT_MUTATION : MARK_READY_MUTATION,
+    { id: pr.node_id },
+    draft ? "convert pull request to draft" : "mark pull request ready for review"
+  );
+  const result = data && (draft ? data.convertPullRequestToDraft : data.markPullRequestReadyForReview);
+  const updated = result && result.pullRequest;
+  if (!updated || updated.isDraft !== draft) {
+    throw new Error("github pull request state change: the request was sent but the outcome is unknown (the response did not confirm the new draft state); it may already have been applied, so check before retrying");
+  }
+  const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "muse", tool: "github_set_pull_request_draft", repo, number, pr_id: pr.id, url: updated.url || pr.html_url, task_id: task_id || null, draft };
+  await writeAudit(env, audit, pr.id);
+  return { id: pr.id, number: updated.number, url: updated.url || pr.html_url, draft: updated.isDraft, changed: true };
+}
+
+async function toolCloseIssue(env, args) {
+  const { repo, number, task_id } = args || {};
+  requireAllowedRepo(env, repo);
+  if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
+  const stateReason = args.state_reason === undefined ? "completed" : args.state_reason;
+  if (stateReason !== "completed" && stateReason !== "not_planned") {
+    throw new Error('state_reason must be "completed" or "not_planned"');
+  }
+  const current = await getFromGitHub(env, `/repos/${repo}/issues/${number}`, "issue lookup");
+  if (current && current.pull_request) throw new Error("the target is a pull request; closing pull requests is not supported by this tool");
+  if (current && current.state === "closed") {
+    // 既に閉じているなら何もしない (冪等)。監査ログも書かない。
+    return { id: current.id, number: current.number, url: current.html_url, state: current.state, state_reason: current.state_reason || null, changed: false };
+  }
+  const data = await patchToGitHub(env, `/repos/${repo}/issues/${number}`, { state: "closed", state_reason: stateReason }, "issue close");
+  const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "muse", tool: "github_close_issue", repo, number, issue_id: data.id, url: data.html_url, task_id: task_id || null, state_reason: stateReason };
+  await writeAudit(env, audit, data.id);
+  return { id: data.id, number: data.number, url: data.html_url, user: data.user && data.user.login, state: data.state, state_reason: data.state_reason || stateReason, changed: true };
+}
+
 // ---- 対応範囲の照会 (読み取り専用) ----
 // 経路選択の前に、対象リポジトリと操作へこの Worker が対応しているかを
 // 確認するためのツール。GitHub API は呼ばず、監査ログも書かない
@@ -625,6 +793,64 @@ const TOOLS = [{
     required: ["repo", "branch", "from_ref", "task_id"],
   },
 }, {
+  name: "github_update_issue_body",
+  description: "Update the title and/or body of a GitHub issue as this agent's GitHub App bot. repo must be in the Worker's allowlist. Precondition checks are mandatory: when body is given, expected_body_sha256 must be the lowercase SHA-256 hex of the current body; when title is given, expected_title_sha256 must be the lowercase SHA-256 hex of the current title. The update is refused when a hash does not match. If the current body carries the creation-time AI declaration footer, the new body must preserve that footer exactly; removing or altering it is refused. The target must be an issue (use github_update_pull_request_body for pull requests).",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      number: { type: "integer", description: "issue number" },
+      title: { type: "string", description: "new title (optional; requires expected_title_sha256)" },
+      body: { type: "string", description: "new body (markdown, optional; requires expected_body_sha256 and must preserve the declaration footer if present)" },
+      expected_title_sha256: { type: "string", description: "lowercase SHA-256 hex of the current title (required when title is given)" },
+      expected_body_sha256: { type: "string", description: "lowercase SHA-256 hex of the current body (required when body is given; the SHA-256 of an empty body if the body is empty)" },
+      task_id: { type: "string", description: "optional task identifier recorded in the audit log" },
+    },
+    required: ["repo", "number"],
+  },
+}, {
+  name: "github_update_pull_request_body",
+  description: "Update the title and/or body of a GitHub pull request as this agent's GitHub App bot. repo must be in the Worker's allowlist. Precondition checks are mandatory: when body is given, expected_body_sha256 must be the lowercase SHA-256 hex of the current body; when title is given, expected_title_sha256 must be the lowercase SHA-256 hex of the current title. The update is refused when a hash does not match. If the current body carries the creation-time AI declaration footer, the new body must preserve that footer exactly; removing or altering it is refused. The target must be a pull request (use github_update_issue_body for issues).",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      number: { type: "integer", description: "pull request number" },
+      title: { type: "string", description: "new title (optional; requires expected_title_sha256)" },
+      body: { type: "string", description: "new body (markdown, optional; requires expected_body_sha256 and must preserve the declaration footer if present)" },
+      expected_title_sha256: { type: "string", description: "lowercase SHA-256 hex of the current title (required when title is given)" },
+      expected_body_sha256: { type: "string", description: "lowercase SHA-256 hex of the current body (required when body is given; the SHA-256 of an empty body if the body is empty)" },
+      task_id: { type: "string", description: "optional task identifier recorded in the audit log" },
+    },
+    required: ["repo", "number"],
+  },
+}, {
+  name: "github_set_pull_request_draft",
+  description: "Mark a GitHub pull request ready for review (draft: false) or convert it back to a draft (draft: true), as this agent's GitHub App bot. repo must be in the Worker's allowlist. If the pull request is already in the requested state, nothing is changed and the result reports changed: false. This tool never merges or enables auto-merge.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      number: { type: "integer", description: "pull request number" },
+      draft: { type: "boolean", description: "true to convert to a draft, false to mark ready for review" },
+      task_id: { type: "string", description: "optional task identifier recorded in the audit log" },
+    },
+    required: ["repo", "number", "draft"],
+  },
+}, {
+  name: "github_close_issue",
+  description: "Close a GitHub issue as this agent's GitHub App bot. repo must be in the Worker's allowlist. state_reason is completed (default) or not_planned. If the issue is already closed, nothing is changed and the result reports changed: false. Pull requests cannot be closed with this tool.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      number: { type: "integer", description: "issue number" },
+      state_reason: { type: "string", enum: ["completed", "not_planned"], description: "close reason (default: completed)" },
+      task_id: { type: "string", description: "optional task identifier recorded in the audit log" },
+    },
+    required: ["repo", "number"],
+  },
+}, {
   name: "github_get_capabilities",
   description: "Report what this Worker supports: the agent name, the repositories in the Worker's allowlist, and the names of the tools it exposes. Read-only: takes no arguments, calls no GitHub API, and writes nothing (no audit log). Use it before choosing a route to check that the target repository and operation are supported by this Worker.",
   inputSchema: {
@@ -657,6 +883,10 @@ async function handleMcp(env, req) {
       else if (name === "github_create_pull_request") out = await toolCreatePullRequest(env, args);
       else if (name === "github_create_commit") out = await toolCreateCommit(env, args);
       else if (name === "github_create_branch") out = await toolCreateBranch(env, args);
+      else if (name === "github_update_issue_body") out = await toolUpdateIssueBody(env, args);
+      else if (name === "github_update_pull_request_body") out = await toolUpdatePullRequestBody(env, args);
+      else if (name === "github_set_pull_request_draft") out = await toolSetPullRequestDraft(env, args);
+      else if (name === "github_close_issue") out = await toolCloseIssue(env, args);
       else if (name === "github_get_capabilities") out = toolGetCapabilities(env);
       else throw new Error(`unknown tool: ${name}`);
       return jsonRpcResult(msg.id, { content: [{ type: "text", text: JSON.stringify(out) }] });

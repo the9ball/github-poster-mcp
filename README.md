@@ -14,8 +14,11 @@
   GitHub の秘密鍵は PKCS#1 形式で配布されるため、WebCrypto 用に PKCS#8 へ変換する
   ロジックを内蔵 (workers/muse/test/keyconv.test.mjs で検証済み)。
 - ガード: 投稿先リポジトリは ALLOWED_REPOS の allowlist 制。Muse 用 Worker のツールは
-  コメント投稿、Issue / PR 作成、bot 名義コミット、ブランチ作成と、読み取り専用の
+  コメント投稿、Issue / PR 作成、bot 名義コミット、ブランチ作成、本文更新
+  (Issue / PR)、Ready / Draft 切り替え、Issue クローズと、読み取り専用の
   対応範囲照会 (github_get_capabilities) のみで、マージ・auto-merge・ブランチ削除は
+  含まない。dot 用 Worker のツールはコメント投稿、本文更新 (Issue / PR)、
+  Ready / Draft 切り替え、Issue クローズと対応範囲照会で、作成系ツールは
   含まない。照会が返すのは Worker の設定上の対応範囲 (allowlist と公開ツールの一覧)
   であり、操作の認可や GitHub App のインストール権限を付与・保証するものではない。
   作成系ツールのうち Issue / PR 作成は task_id と関与したすべての AI の申告
@@ -41,6 +44,19 @@
   できないので、履歴の整理は追加コミット + マージ時の squash で行う。
   ブランチ作成 (github_create_branch) は、既存ブランチにしか書けない
   createCommitOnBranch の前提として用意したもので、作成のみ (削除は含まない)。
+- 本文更新 (github_update_issue_body / github_update_pull_request_body): タイトルと
+  本文のどちらか、または両方を更新する。ほかの更新や申告が失われる事故を防ぐため、
+  更新前の内容との照合を必須にする。本文を変える場合は現在の本文の SHA-256
+  (expected_body_sha256)、タイトルを変える場合は現在のタイトルの SHA-256
+  (expected_title_sha256) を渡し、一致しなければ更新しない。現在の本文に作成時の
+  全 AI 申告フッターがある場合、新しい本文にも同一のフッターがそのまま残って
+  いなければ拒否する。対象種別 (Issue 用 / PR 用) を取り違えた呼び出しも拒否する。
+- Ready / Draft 切り替え (github_set_pull_request_draft): draft: false で Ready 化、
+  draft: true で Draft へ戻す (GraphQL の markPullRequestReadyForReview /
+  convertPullRequestToDraft)。既に目的の状態なら何もせず changed: false を返す。
+- Issue クローズ (github_close_issue): state_reason は completed (既定) か
+  not_planned。既に閉じている Issue では何もせず changed: false を返す。
+  PR はこのツールでは閉じない。
 - 監査ログ: 依頼元・repo・番号・コメント ID・task_id・時刻のメタデータのみ (本文なし)。
   AUDIT KV binding があれば永続化、なければ console ログ。
 
