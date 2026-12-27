@@ -3,17 +3,18 @@
 // コメント投稿・Issue / PR 作成・bot 名義コミット・ブランチ作成・本文更新・
 // Ready / Draft 切り替え・Issue クローズ・コメント編集・PR クローズ・
 // ブランチ削除・ラベル付与 / 取り外し・ラベル作成・PR の base 変更・
-// ブランチマージと、対応範囲の照会 (読み取り専用) を依頼する。
+// ブランチマージ・ブランチ先端の force 更新と、対応範囲の照会
+// (読み取り専用) を依頼する。
 // GitHub App の秘密鍵は Worker の secret にのみ置く。
 //
-// PoC スコープ: App 1 つ (Muse) / ツール 18 本 (github_post_comment,
+// PoC スコープ: App 1 つ (Muse) / ツール 19 本 (github_post_comment,
 // github_create_issue, github_create_pull_request, github_create_commit,
 // github_create_branch, github_update_issue_body,
 // github_update_pull_request_body, github_set_pull_request_draft,
 // github_close_issue, github_update_comment, github_close_pull_request,
 // github_delete_branch, github_add_labels, github_remove_label,
 // github_create_label, github_change_pull_request_base, github_merge_branch,
-// github_get_capabilities) /
+// github_force_update_branch, github_get_capabilities) /
 // 対象リポジトリは env.ALLOWED_REPOS (カンマ区切り) の allowlist 制。
 // 作成系ツールは task_id と関与したすべての AI の申告を必須とし、
 // 本文末尾へ固定書式フッターを自動付与する (所有者判断: .dotfiles Issue #511)。
@@ -21,8 +22,8 @@
 // 署名は GitHub が付ける。Co-Authored-By は申告から道具側が生成する。
 // PR のマージ・auto-merge は含めない (ブランチ同士のマージは、デフォルト
 // ブランチを取り込み先にしない専用ツールでのみ行う)。コメント編集は
-// 自 App の bot が投稿したコメントに限り、ブランチ削除は先端 OID の
-// 照合つきの専用ツールでのみ行う。
+// 自 App の bot が投稿したコメントに限り、ブランチ削除とブランチ先端の
+// force 更新は、先端 OID の照合つきの専用ツールでのみ行う。
 
 const TOKEN_CACHE = { token: null, expiresAt: 0 };
 
@@ -1341,6 +1342,128 @@ async function toolMergeBranch(env, args) {
   return { repo, base, head, base_oid: baseOid, head_oid: headOid, merge_commit_oid: mergeCommitOid, url: data.html_url || null, changed: true };
 }
 
+// ---- ブランチ先端の force 更新 ----
+// リベース後の PR ブランチの先端を、リポジトリ内に既に存在するコミット
+// へ付け替える用途 (リベース後のコミット自体は、呼び出し側が
+// github_create_commit 等でリポジトリ内に用意済みであることが前提で、
+// このツールはブランチ先端の付け替えだけを担う)。この操作は履歴を
+// 書き換える: 先端を付け替えると、それまで先端だったコミットはその
+// ブランチから到達できなくなり、取り消しが効かない場合がある。そのため
+// 安全策として次を必須にする:
+// - リポジトリのデフォルトブランチは拒否する。
+// - 現在の先端と必須引数 expected_oid の一致を必須とし、一致しない場合は
+//   更新しない。更新自体も、ブランチ削除と同じく GraphQL updateRefs で
+//   beforeOid に現在の先端を固定し、force を有効にした条件付き更新として
+//   実行するため、照合の後に先端が動いていた場合は、前提条件の不一致
+//   (STALE_DATA) で拒否される。
+// - 移動先 new_oid は、リポジトリ内のコミットとして存在することを照会で
+//   確かめる。存在しない場合は拒否し、照会で状態が判定できない場合
+//   (不正な応答・通信失敗) は書き込まない。
+// - 既に先端が new_oid の場合は何もせず changed: false を返す (冪等。
+//   更新 API は呼ばず、監査ログも書かない)。
+// - 更新後は ref を読み戻し、先端が new_oid と一致することを確認してから
+//   成功とする。確認できない場合は結果不明として扱い、成功の監査ログも
+//   書かない。
+const FORCE_UPDATE_BRANCH_MUTATION =
+  "mutation($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }";
+
+// リポジトリ内のコミットを OID で取得する。コミットがなければ null。
+// 「不在」と言えるのは 404 のときだけとする。200 の応答は、対象の
+// コミットそのものであること (SHA が一致し、コミットであること) を
+// 確認する。不正な応答や通信失敗は、コミットの状態が分からないため
+// 結果不明として投げる (getRefShaOrNull / getLabelOrNull と同じ規則)。
+async function getCommitOrNull(env, repo, oid) {
+  const token = await getInstallationToken(env);
+  let res;
+  try {
+    res = await fetch(`https://api.github.com/repos/${repo}/git/commits/${oid}`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp" },
+    });
+  } catch (e) {
+    throw new Error(`github commit lookup: the request failed (${e.message}); the commit state is unknown, so check before retrying`);
+  }
+  if (res.status === 404) return null;
+  let data;
+  try {
+    data = await res.json();
+  } catch (e) {
+    throw new Error("github commit lookup: the response could not be read; the commit state is unknown, so check before retrying");
+  }
+  if (!res.ok) throw new Error(`github commit lookup failed: ${res.status} ${JSON.stringify(data).slice(0, 300)}`);
+  if (!data || typeof data.sha !== "string" || data.sha.toLowerCase() !== oid.toLowerCase()) {
+    throw new Error("github commit lookup: the response did not confirm the requested commit; the commit state is unknown, so check before retrying");
+  }
+  return data;
+}
+
+async function toolForceUpdateBranch(env, args) {
+  const { repo, branch, task_id } = args || {};
+  requireAllowedRepo(env, repo);
+  requireBranchName(branch, "branch");
+  if (!isCommitOid(args && args.expected_oid)) {
+    throw new Error("expected_oid must be a 40-char hex commit OID");
+  }
+  if (!isCommitOid(args && args.new_oid)) {
+    throw new Error("new_oid must be a 40-char hex commit OID");
+  }
+  const expectedOid = args.expected_oid.toLowerCase();
+  const newOid = args.new_oid.toLowerCase();
+  const repoData = await getFromGitHub(env, `/repos/${repo}`, "repo lookup");
+  if (typeof repoData.default_branch !== "string" || repoData.default_branch.length === 0) throw new Error("could not determine the default branch");
+  if (branch === repoData.default_branch) throw new Error("the default branch cannot be force-updated");
+  if (typeof repoData.node_id !== "string" || repoData.node_id.length === 0) throw new Error("could not determine the repository id");
+  const currentOrNull = await getRefShaOrNull(env, repo, branch);
+  if (!currentOrNull) throw new Error(`branch not found: ${branch}`);
+  const current = currentOrNull.toLowerCase();
+  if (current !== expectedOid) {
+    throw new Error("branch head mismatch: the branch's current head does not match expected_oid; re-read the current head and retry");
+  }
+  if (current === newOid) {
+    // 既に移動先を指しているなら何もしない (冪等)。更新 API は呼ばず、
+    // 監査ログも書かない。
+    return { repo, branch, previous_oid: current, oid: newOid, changed: false };
+  }
+  // 移動先のコミットがリポジトリ内に存在することを照会で確かめる。
+  // 「不在」と言えるのは対象コミットへの 404 のときだけであり、不正な
+  // 応答・通信失敗は getCommitOrNull が状態不明として投げるため、
+  // そのまま伝播して書き込まない (監査ログも書かない)。
+  const target = await getCommitOrNull(env, repo, newOid);
+  if (!target) throw new Error(`commit not found in the repository: ${newOid}`);
+  const variables = {
+    input: {
+      repositoryId: repoData.node_id,
+      refUpdates: [{ name: `refs/heads/${branch}`, afterOid: newOid, beforeOid: current, force: true }],
+    },
+  };
+  let data;
+  try {
+    data = await graphqlToGitHub(env, FORCE_UPDATE_BRANCH_MUTATION, variables, "branch force update");
+  } catch (e) {
+    // graphqlToGitHub の結果不明メッセージは作成系の文言 (created) を含む
+    // ため、force 更新の文言に包み直す (ブランチ削除と同じ扱い)。確定した
+    // 拒否 (STALE_DATA 等) はそのまま返す。
+    if (/outcome is unknown/.test(e.message)) {
+      throw new Error("github branch force update: the request was sent but the outcome is unknown; it may already have been applied, so check before retrying");
+    }
+    throw e;
+  }
+  if (!data || typeof data.updateRefs !== "object" || data.updateRefs === null) {
+    throw new Error("github branch force update: the request was sent but the outcome is unknown (the response did not confirm the update); it may already have been applied, so check before retrying");
+  }
+  let after;
+  try {
+    after = await getRefShaOrNull(env, repo, branch);
+  } catch (e) {
+    throw new Error(`github branch force update: the request was sent but the outcome is unknown (the post-update check failed: ${e.message}); it may already have been applied, so check before retrying`);
+  }
+  if (!after || after.toLowerCase() !== newOid) {
+    throw new Error("github branch force update: the request was sent but the outcome is unknown (the post-update check did not confirm the new head); it may already have been applied, so check before retrying");
+  }
+  const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "muse", tool: "github_force_update_branch", repo, branch, previous_oid: current, oid: newOid, task_id: task_id || null };
+  await writeAudit(env, audit, newOid);
+  return { repo, branch, previous_oid: current, oid: newOid, changed: true };
+}
+
 // ---- 対応範囲の照会 (読み取り専用) ----
 // 経路選択の前に、対象リポジトリと操作へこの Worker が対応しているかを
 // 確認するためのツール。GitHub API は呼ばず、監査ログも書かない
@@ -1610,6 +1733,20 @@ const TOOLS = [{
     required: ["repo", "base", "head", "expected_base_oid"],
   },
 }, {
+  name: "github_force_update_branch",
+  description: "Force-update a branch's head to a commit that already exists in the repository, as this agent's GitHub App bot. Intended use: repointing a pull request branch at its rebased commits (the replacement commits must already exist in the repository, e.g. created with github_create_commit; this tool only moves the branch head and creates no commits). This rewrites the branch's history: commits that were reachable only from the previous head may become unreachable, and the move may not be undoable. repo must be in the Worker's allowlist. The repository's default branch cannot be force-updated. expected_oid (the branch's current head commit OID) is required, and the update is refused when the current head does not match it; the update itself also runs as a conditional update pinned to expected_oid, so a head that moved after the check is refused rather than overwritten. new_oid must name a commit that already exists in the repository; a target that cannot be confirmed stops the call before any write. If the branch already points at new_oid, nothing changes and the result reports changed: false. After updating, the tool re-reads the ref and succeeds only when the head verifiably matches new_oid.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      branch: { type: "string", description: "branch whose head is force-updated (unqualified name; must not be the repository's default branch)" },
+      expected_oid: { type: "string", description: "the branch's current head commit OID (40 hex chars); the update is refused when it does not match" },
+      new_oid: { type: "string", description: "the commit OID the branch head moves to (40 hex chars; must already exist in the repository)" },
+      task_id: { type: "string", description: "optional task identifier recorded in the audit log" },
+    },
+    required: ["repo", "branch", "expected_oid", "new_oid"],
+  },
+}, {
   name: "github_get_capabilities",
   description: "Report what this Worker supports: the agent name, the repositories in the Worker's allowlist, and the names of the tools it exposes. Read-only: takes no arguments, calls no GitHub API, and writes nothing (no audit log). Use it before choosing a route to check that the target repository and operation are supported by this Worker.",
   inputSchema: {
@@ -1627,7 +1764,7 @@ async function handleMcp(env, req) {
     return jsonRpcResult(msg.id, {
       protocolVersion: "2025-03-26",
       capabilities: { tools: {} },
-      serverInfo: { name: "github-poster-mcp", version: "0.2.5" },
+      serverInfo: { name: "github-poster-mcp", version: "0.2.6" },
     });
   }
   if (msg.method === "ping") return jsonRpcResult(msg.id, {});
@@ -1654,6 +1791,7 @@ async function handleMcp(env, req) {
       else if (name === "github_create_label") out = await toolCreateLabel(env, args);
       else if (name === "github_change_pull_request_base") out = await toolChangePullRequestBase(env, args);
       else if (name === "github_merge_branch") out = await toolMergeBranch(env, args);
+      else if (name === "github_force_update_branch") out = await toolForceUpdateBranch(env, args);
       else if (name === "github_get_capabilities") out = toolGetCapabilities(env);
       else throw new Error(`unknown tool: ${name}`);
       return jsonRpcResult(msg.id, { content: [{ type: "text", text: JSON.stringify(out) }] });
