@@ -35,6 +35,10 @@ const FOOTER = buildFooter(DECL);
 const FOOTER_ONLY = FOOTER.replace(/^\n/, "");
 // 本文の途中でフッターの目印に触れ、末尾に本物のフッターがある本文
 const MENTION_BODY = `フッターの目印 ${FOOTER_MARKER} について議論する。\nこの行は自由に変更できる。\n` + FOOTER;
+// 改行が CRLF の本文 (フッターも CRLF)
+const CRLF_FOOTER_BODY = ("crlf body\n" + FOOTER).replace(/\n/g, "\r\n");
+// フッターの後ろに追記がある本文
+const TRAILING_BODY = "trailing body\n" + FOOTER + "\n追記: 後からのメモ";
 
 const store = {
   issue42: { id: 111, number: 42, title: "old title", body: "hello\n" + FOOTER, html_url: "https://github.com/the9ball/.dotfiles/issues/42", user: { login: "the9ball-muse-agent[bot]" }, state: "open" },
@@ -44,6 +48,8 @@ const store = {
   issue99: { id: 444, number: 99, title: "closed", body: "b", html_url: "https://github.com/the9ball/.dotfiles/issues/99", user: { login: "the9ball-muse-agent[bot]" }, state: "closed", state_reason: "completed" },
   issue63: { id: 555, number: 63, title: "footer only", body: FOOTER_ONLY, html_url: "https://github.com/the9ball/.dotfiles/issues/63", user: { login: "the9ball-muse-agent[bot]" }, state: "open" },
   issue64: { id: 666, number: 64, title: "discusses footer", body: MENTION_BODY, html_url: "https://github.com/the9ball/.dotfiles/issues/64", user: { login: "the9ball-muse-agent[bot]" }, state: "open" },
+  issue65: { id: 777, number: 65, title: "crlf body", body: CRLF_FOOTER_BODY, html_url: "https://github.com/the9ball/.dotfiles/issues/65", user: { login: "the9ball-muse-agent[bot]" }, state: "open" },
+  issue66: { id: 888, number: 66, title: "trailing body", body: TRAILING_BODY, html_url: "https://github.com/the9ball/.dotfiles/issues/66", user: { login: "the9ball-muse-agent[bot]" }, state: "open" },
 };
 
 const calls = [];
@@ -73,7 +79,7 @@ globalThis.fetch = async (url, opts = {}) => {
   }
   const issueMatch = url.match(/\/repos\/the9ball\/\.dotfiles\/issues\/(\d+)$/);
   if (issueMatch) {
-    const key = { 42: "issue42", 7: "pr7issue", 55: "issue55", 99: "issue99", 63: "issue63", 64: "issue64" }[issueMatch[1]];
+    const key = { 42: "issue42", 7: "pr7issue", 55: "issue55", 99: "issue99", 63: "issue63", 64: "issue64", 65: "issue65", 66: "issue66" }[issueMatch[1]];
     if (!key) throw new Error(`unexpected issue number: ${issueMatch[1]}`);
     if (method === "GET") return jsonResponse(200, { ...store[key] });
     if (method === "PATCH") {
@@ -229,18 +235,60 @@ await assert.rejects(
 );
 console.log("close issue PASS");
 
-// ---- フッターの後ろへの内容追加は拒否 (フッター改変として扱う) ----
-calls.length = 0;
-await assert.rejects(
-  () => toolUpdateIssueBody(env, { repo: "the9ball/.dotfiles", number: 42, body: store.issue42.body + "\nextra after footer", expected_body_sha256: sha256(store.issue42.body) }),
+// ---- フッター認識: CRLF・後ろの追記・fail-closed (P2-1) ----
+// 認識はブロック単位。改行が CRLF でも、フッターの後ろに追記が
+// あっても、現在の本文のフッターを認識して保護する。
+const CANONICAL_FOOTER_BLOCK = "---\n\n<!-- github-poster-mcp:footer -->\ntask_id: TASK-1\nImplemented by: Muse\nInvolved AIs: Muse, Dot";
+assert.equal(extractDeclarationFooter(CRLF_FOOTER_BODY), CANONICAL_FOOTER_BLOCK);
+assert.equal(extractDeclarationFooter(TRAILING_BODY), CANONICAL_FOOTER_BLOCK);
+// マーカーの行があるのにブロックとして認識できない場合は fail-closed
+assert.throws(
+  () => extractDeclarationFooter("本文\n\n<!-- github-poster-mcp:footer -->\ntask_id: TASK-1\n壊れた行"),
   /declaration footer/
 );
-assert.equal(patchCalls().length, 0);
-console.log("update body footer append rejection PASS");
+calls.length = 0;
+// レビュー表 (1) 作成時のまま (LF): フッターを消す更新は拒否
+await assert.rejects(
+  () => toolUpdateIssueBody(env, { repo: "the9ball/.dotfiles", number: 42, body: "no footer", expected_body_sha256: sha256(store.issue42.body) }),
+  /declaration footer/
+);
+// 新しい本文でフッターの後ろに追記しても、ブロックが同一なら保持とみなす
+const appended = await toolUpdateIssueBody(env, {
+  repo: "the9ball/.dotfiles", number: 42, body: store.issue42.body + "\nextra after footer",
+  expected_body_sha256: sha256(store.issue42.body),
+});
+assert.equal(appended.number, 42);
+// レビュー表 (2) 現在の本文が CRLF: 正しい照合ハッシュでもフッターを消す更新は拒否
+await assert.rejects(
+  () => toolUpdateIssueBody(env, { repo: "the9ball/.dotfiles", number: 65, body: "no footer", expected_body_sha256: sha256(store.issue65.body) }),
+  /declaration footer/
+);
+// CRLF の本文から、同じフッターを LF で保持する更新は成立する
+const crlfKept = await toolUpdateIssueBody(env, {
+  repo: "the9ball/.dotfiles", number: 65, body: "crlf body edited\n" + FOOTER,
+  expected_body_sha256: sha256(store.issue65.body),
+});
+assert.equal(crlfKept.number, 65);
+// レビュー表 (3) フッターの後ろに追記がある本文: フッターを消す更新は拒否
+await assert.rejects(
+  () => toolUpdateIssueBody(env, { repo: "the9ball/.dotfiles", number: 66, body: "no footer", expected_body_sha256: sha256(store.issue66.body) }),
+  /declaration footer/
+);
+// 追記ごと保持する更新 (追記の編集) は成立する
+const trailingKept = await toolUpdateIssueBody(env, {
+  repo: "the9ball/.dotfiles", number: 66,
+  body: store.issue66.body.replace("後からのメモ", "編集したメモ"),
+  expected_body_sha256: sha256(store.issue66.body),
+});
+assert.equal(trailingKept.number, 66);
+assert.ok(store.issue66.body.includes("編集したメモ"));
+assert.equal(patchCalls().length, 3);
+console.log("footer recognition crlf and trailing PASS");
 
 // ---- PATCH 応答の事後確認: 確認できない応答は結果不明で、監査も書かない ----
 const auditPuts = [];
-const envAudit = { ...env, AUDIT: { put: async (k, v) => { auditPuts.push(k); } } };
+const auditValues = [];
+const envAudit = { ...env, AUDIT: { put: async (k, v) => { auditPuts.push(k); auditValues.push(v); } } };
 const bodyBefore = store.issue42.body;
 // 200 でも空オブジェクトでは対象も値も確認できない
 patchOverride = () => jsonResponse(200, {});
@@ -305,6 +353,35 @@ assert.equal(closedIdem.changed, false);
 assert.equal(auditPuts.length, 0);
 console.log("close issue response verification PASS");
 
+// ---- 監査ログの内容: 本文が混入せず、メタデータだけが残る (P3-2) ----
+auditValues.length = 0;
+const auditLogLines = [];
+const origConsoleLog = console.log;
+console.log = (...a) => { auditLogLines.push(a.join(" ")); };
+let auditContentResult;
+try {
+  auditContentResult = await toolUpdateIssueBody(envAudit, {
+    repo: "the9ball/.dotfiles", number: 42, body: "AUDIT-CONTENT-PROBE body text\n" + FOOTER,
+    expected_body_sha256: sha256(store.issue42.body),
+  });
+} finally {
+  console.log = origConsoleLog;
+}
+assert.equal(auditContentResult.number, 42);
+assert.equal(auditValues.length, 1);
+const auditEntry = JSON.parse(auditValues[0]);
+assert.equal(auditEntry.agent, "muse");
+assert.equal(auditEntry.tool, "github_update_issue_body");
+assert.equal(auditEntry.repo, "the9ball/.dotfiles");
+assert.equal(auditEntry.number, 42);
+assert.deepEqual(auditEntry.updated_fields, ["body"]);
+assert.ok(!auditValues[0].includes("AUDIT-CONTENT-PROBE"));
+// console 側の監査ログにも本文は出ない
+const auditConsoleEntries = auditLogLines.filter((l) => l.includes('"audit"'));
+assert.equal(auditConsoleEntries.length, 1);
+assert.ok(!auditConsoleEntries[0].includes("AUDIT-CONTENT-PROBE"));
+console.log("audit log content PASS");
+
 // ---- Ready / Draft: 結果不明系の分岐と冪等時の監査なし ----
 // store.pr7 は draft: true。mutation が逆の状態を返したら結果不明
 graphqlOverride = () => jsonResponse(200, { data: { markPullRequestReadyForReview: { pullRequest: { number: 7, isDraft: true, url: store.pr7.html_url } } } });
@@ -332,7 +409,7 @@ assert.equal(graphqlCalls().length, 0);
 assert.equal(auditPuts.length, 0);
 console.log("set pull request draft unknown outcomes PASS");
 
-// ---- フッター認識は末尾の固定書式ブロックだけ (P3-1 / P3-2) ----
+// ---- フッター認識の範囲 (P3-1 / P3-2、認識規則は P2-1 で改訂) ----
 // 本文の途中でマーカーに触れているだけではフッターとはみなさない
 assert.equal(
   extractDeclarationFooter(`1行目\n目印 ${FOOTER_MARKER} の説明\n3行目\n4行目\n5行目\n6行目\n7行目`),

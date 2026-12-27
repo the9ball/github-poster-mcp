@@ -243,25 +243,43 @@ function requireSha256(value, name) {
   }
 }
 
-// 本文末尾の申告フッターブロックを取り出す。フッターとして認識する
-// のは、作成ツールが付与する固定書式の末尾 6 行 (区切り線、空行、
-// マーカー、task_id / Implemented by / Involved AIs の各行) だけと
-// する。本文の途中でマーカーや区切り線に触れているだけではフッター
-// とはみなさず、本文がフッターだけの場合 (フッターが先頭にある
-// 場合) も末尾ブロックとして認識する (muse Worker と同一の規則)。
-// フッターがない本文では null を返す。
+// 申告フッターブロックを取り出す。認識の規則は muse Worker と同一:
+// - 改行コードの違い (CRLF / CR) と各行の末尾の空白は吸収する。
+// - 作成ツールが付与する固定書式の 6 行ブロック (区切り線、空行、
+//   マーカー、task_id / Implemented by / Involved AIs の各行) を、
+//   末尾に限らず本文中で最後に現れる位置から探す。フッターの後ろ
+//   に追記がある本文でも認識し、本文がフッターだけの場合もブロッ
+//   クとして認識する。
+// - マーカーの行があるのにブロックとして認識できない場合は、
+//   保護が黙って外れるのを防ぐため、null ではなくエラーを投げる
+//   (fail-closed。本文更新は拒否される)。
+// - 本文の途中でマーカーに触れているだけ (マーカーが行の一部と
+//   して現れる場合) ではフッターとはみなさない。
+// フッターがない本文では null を返す。戻り値のブロックは改行を
+// LF にそろえた形で、現在の本文と新しい本文の照合に使う。
 function extractDeclarationFooter(body) {
   if (typeof body !== "string") return null;
-  const lines = body.replace(/\s+$/, "").split("\n");
-  if (lines.length < 6) return null;
-  const tail = lines.slice(-6);
-  if (tail[0] !== "---") return null;
-  if (tail[1] !== "") return null;
-  if (tail[2] !== FOOTER_MARKER) return null;
-  if (!tail[3].startsWith("task_id: ")) return null;
-  if (!tail[4].startsWith("Implemented by: ")) return null;
-  if (!tail[5].startsWith("Involved AIs: ")) return null;
-  return tail.join("\n");
+  const lines = body
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.replace(/\s+$/, ""));
+  while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  for (let i = lines.length - 6; i >= 0; i--) {
+    if (
+      lines[i] === "---" &&
+      lines[i + 1] === "" &&
+      lines[i + 2] === FOOTER_MARKER &&
+      lines[i + 3].startsWith("task_id: ") &&
+      lines[i + 4].startsWith("Implemented by: ") &&
+      lines[i + 5].startsWith("Involved AIs: ")
+    ) {
+      return lines.slice(i, i + 6).join("\n");
+    }
+  }
+  if (lines.includes(FOOTER_MARKER)) {
+    throw new Error("an AI declaration footer marker is present but the footer block could not be recognized; refusing to update");
+  }
+  return null;
 }
 
 async function toolUpdateBody(env, args, props, kind) {
