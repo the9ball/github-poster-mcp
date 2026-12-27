@@ -78,3 +78,15 @@ jobs:
           echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
           tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
           /tmp/gitleaks git --redact .
+
+  # Gate job for the ruleset's required status check: the required check
+  # name stays fixed on this job, so adding CI jobs only means extending
+  # the needs list here. It runs only when an upstream job failed, and a
+  # skipped required check counts as satisfied.
+  pr_approved:
+    if: ${{ failure() }}
+    needs: [check]
+    runs-on: ubuntu-slim
+    timeout-minutes: 1
+    steps:
+      - run: exit 1
