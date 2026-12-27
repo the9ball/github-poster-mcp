@@ -36,6 +36,7 @@ const SHA_STATUS_NOTOTAL = "6".repeat(40);
 
 const sha256 = (s) => createHash("sha256").update(s).digest("hex");
 const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
+const gitBlobSha = (data) => { const buf = Buffer.isBuffer(data) ? data : Buffer.from(data, "utf8"); return createHash("sha1").update(Buffer.concat([Buffer.from(`blob ${buf.length}\0`, "utf8"), buf])).digest("hex"); };
 
 const ISSUE_7 = {
   id: 700, number: 7, html_url: "https://github.com/the9ball/.dotfiles/issues/7",
@@ -61,12 +62,14 @@ const PR_19 = { ...PR_11, id: 1900, number: 19, head: { ref: "many-statuses", sh
 const PR_20 = { ...PR_11, id: 2000, number: 20, head: { ref: "no-status-total", sha: SHA_STATUS_NOTOTAL } };
 
 const calls = [];
+const allCalls = [];
 function jsonResponse(status, obj) {
   return { ok: status >= 200 && status < 300, status, json: async () => obj, text: async () => JSON.stringify(obj) };
 }
 globalThis.fetch = async (url, opts = {}) => {
   const method = opts.method || "GET";
   calls.push({ url, opts, method });
+  allCalls.push({ url, opts, method });
   if (url.includes("/access_tokens")) {
     return jsonResponse(201, { token: "test-token", expires_at: new Date(Date.now() + 3600e3).toISOString() });
   }
@@ -81,6 +84,7 @@ globalThis.fetch = async (url, opts = {}) => {
   if (url === `${R}/pulls/18`) return jsonResponse(200, PR_18);
   if (url === `${R}/pulls/19`) return jsonResponse(200, PR_19);
   if (url === `${R}/pulls/20`) return jsonResponse(200, PR_20);
+  if (url === `${R}/pulls/22`) return jsonResponse(200, { ...PR_11, id: 2200, number: 999, head: { ref: "number-mismatch", sha: SHA_HEAD } });
   if (url.startsWith(`${R}/pulls/`)) return jsonResponse(404, { message: "Not Found" });
   if (url.startsWith(`${R}/issues/7/comments`)) {
     // API は常に古い順 (昇順) で返す
@@ -103,6 +107,15 @@ globalThis.fetch = async (url, opts = {}) => {
       body: `comment ${i + 1}`, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z",
     }));
     return jsonResponse(200, all.slice((page - 1) * 100, page * 100));
+  }
+  if (url.startsWith(`${R}/issues/23/comments`)) {
+    // 常に満ページ (100 件) を返す: 上限 100 ページに達したらエラーになることの検証用
+    const page = Number(new URL(url).searchParams.get("page") || "1");
+    const items = Array.from({ length: 100 }, (_, i) => ({
+      id: (page - 1) * 100 + i + 1, html_url: `https://example.invalid/m${(page - 1) * 100 + i + 1}`, user: { login: "the9ball" },
+      body: `flood ${i + 1}`, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z",
+    }));
+    return jsonResponse(200, items);
   }
   if (url.startsWith(`${R}/issues/`)) return jsonResponse(404, { message: "Not Found" });
   if (url === `${R}/commits/${SHA_HEAD}/check-runs?per_page=100`) {
@@ -144,14 +157,14 @@ globalThis.fetch = async (url, opts = {}) => {
     return jsonResponse(200, { state: "success", sha: SHA_STATUS_NOTOTAL, statuses: [] });
   }
   if (url.startsWith(`${R}/contents/docs/hello.txt`)) {
-    return jsonResponse(200, { type: "file", encoding: "base64", content: b64("hello world\n"), size: 12, sha: SHA_FILE, name: "hello.txt", path: "docs/hello.txt" });
+    return jsonResponse(200, { type: "file", encoding: "base64", content: b64("hello world\n"), size: 12, sha: gitBlobSha("hello world\n"), name: "hello.txt", path: "docs/hello.txt" });
   }
   if (url.startsWith(`${R}/contents/big.bin`)) {
     return jsonResponse(200, { type: "file", encoding: "base64", content: "", size: 300000, sha: SHA_FILE, name: "big.bin", path: "big.bin" });
   }
   if (url.startsWith(`${R}/contents/bin.dat`)) {
     const raw = Buffer.from([0x41, 0x00, 0x42]).toString("base64");
-    return jsonResponse(200, { type: "file", encoding: "base64", content: raw, size: 3, sha: SHA_FILE, name: "bin.dat", path: "bin.dat" });
+    return jsonResponse(200, { type: "file", encoding: "base64", content: raw, size: 3, sha: gitBlobSha(Buffer.from([0x41, 0x00, 0x42])), name: "bin.dat", path: "bin.dat" });
   }
   if (url.startsWith(`${R}/contents/docs`) && !url.includes("hello")) {
     return jsonResponse(200, [
@@ -165,6 +178,22 @@ globalThis.fetch = async (url, opts = {}) => {
   }
   if (url.startsWith(`${R}/contents/link.txt`)) {
     return jsonResponse(200, { type: "symlink", target: "docs/hello.txt", sha: SHA_FILE, name: "link.txt", path: "link.txt" });
+  }
+  if (url.startsWith(`${R}/contents/symlink-file.txt`)) {
+    // 実際のシンボリックリンク解決応答の形: path は要求パスそのまま、
+    // content / size はリンク先のもの、sha はリンク自身の blob の SHA
+    return jsonResponse(200, { type: "file", encoding: "base64", content: b64("hello world\n"), size: 12, sha: gitBlobSha("docs/hello.txt"), name: "symlink-file.txt", path: "symlink-file.txt" });
+  }
+  if (url.startsWith(`${R}/contents/bom.txt`)) {
+    const rawBytes = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("hello\n", "utf8")]);
+    return jsonResponse(200, { type: "file", encoding: "base64", content: rawBytes.toString("base64"), size: rawBytes.length, sha: gitBlobSha(rawBytes), name: "bom.txt", path: "bom.txt" });
+  }
+  if (url.startsWith(`${R}/contents/invalid.txt`)) {
+    const rawBytes = Buffer.from([0xff, 0x41, 0x82]);
+    return jsonResponse(200, { type: "file", encoding: "base64", content: rawBytes.toString("base64"), size: rawBytes.length, sha: gitBlobSha(rawBytes), name: "invalid.txt", path: "invalid.txt" });
+  }
+  if (url.startsWith(`${R}/contents/manydir`)) {
+    return jsonResponse(200, Array.from({ length: 1000 }, (_, i) => ({ name: `f${i}.txt`, path: `manydir/f${i}.txt`, type: "file" })));
   }
   if (url.startsWith(`${R}/contents/`)) return jsonResponse(404, { message: "Not Found" });
   const refMatch = url.match(/^https:\/\/api\.github\.com\/repos\/the9ball\/\.dotfiles\/git\/ref\/heads\/(.+)$/);
@@ -260,6 +289,12 @@ assert.equal(paged.truncated, true);
 assert.deepEqual(paged.comments.map((c) => c.id), Array.from({ length: 30 }, (_, i) => 1221 + i));
 assert.equal(calls.filter((c) => c.url.includes("/issues/21/comments")).length, 3);
 console.log("list issue comments paging PASS");
+// ---- list_issue_comments: 上限 100 ページに達したらエラーにする (P3-6) ----
+await assert.rejects(
+  () => toolListIssueComments(env, { repo: "the9ball/.dotfiles", number: 23 }, props),
+  /exceeded the maximum number of pages/
+);
+console.log("list issue comments max pages PASS");
 
 // ---- list_issue_comments: 長い本文は切り詰めて示す ----
 const longList = await toolListIssueComments(env, { repo: "the9ball/.dotfiles", number: 12 }, props);
@@ -331,6 +366,12 @@ await assert.rejects(
   /failed: 404/
 );
 console.log("get pull request checks malformed PASS");
+// ---- get_pull_request_checks: PR 番号が一致しない応答は拒否する (P3-6) ----
+await assert.rejects(
+  () => toolGetPullRequestChecks(env, { repo: "the9ball/.dotfiles", number: 22 }, props),
+  /did not confirm the pull request/
+);
+console.log("get pull request checks number mismatch PASS");
 
 // ---- get_file_contents: 正常系 (ref 指定つき) ----
 resetCalls();
@@ -363,6 +404,12 @@ assert.deepEqual(dir.entries, [
   { name: "hello.txt", path: "docs/hello.txt", type: "file" },
   { name: "sub", path: "docs/sub", type: "dir" },
 ]);
+assert.equal(dir.entries_truncated, false);
+const manyDir = await toolGetFileContents(env, { repo: "the9ball/.dotfiles", path: "manydir" }, props);
+assert.equal(manyDir.type, "dir");
+assert.equal(manyDir.entries.length, 1000);
+assert.equal(manyDir.entries_truncated, true);
+console.log("get file contents dir truncated PASS");
 const link = await toolGetFileContents(env, { repo: "the9ball/.dotfiles", path: "link.txt" }, props);
 assert.equal(link.type, "symlink");
 assert.equal(link.target, "docs/hello.txt");
@@ -375,6 +422,20 @@ assert.equal(alias.content, null);
 assert.equal(alias.resolved_path, "docs/hello.txt");
 assert.match(alias.content_omitted_reason, /resolved the requested path/);
 console.log("get file contents resolved path PASS");
+// ---- get_file_contents: path が要求パスと同じシンボリックリンク解決形でも内容を返さない (P2-1) ----
+const symlinkFile = await toolGetFileContents(env, { repo: "the9ball/.dotfiles", path: "symlink-file.txt" }, props);
+assert.equal(symlinkFile.type, "file");
+assert.equal(symlinkFile.content, null);
+assert.match(symlinkFile.content_omitted_reason, /blob SHA-1 does not match/);
+console.log("get file contents symlink blob sha PASS");
+
+// ---- get_file_contents: BOM は保持し、UTF-8 でない内容は理由を付けて省く (P3-1) ----
+const bomFile = await toolGetFileContents(env, { repo: "the9ball/.dotfiles", path: "bom.txt" }, props);
+assert.equal(bomFile.content, "\uFEFFhello\n");
+const invalidFile = await toolGetFileContents(env, { repo: "the9ball/.dotfiles", path: "invalid.txt" }, props);
+assert.equal(invalidFile.content, null);
+assert.match(invalidFile.content_omitted_reason, /not valid UTF-8/);
+console.log("get file contents text decoding PASS");
 
 // ---- get_file_contents: 存在しないパスと不正なパス ----
 await assert.rejects(
@@ -410,8 +471,8 @@ await assert.rejects(() => toolGetBranch(env, { repo: "the9ball/sandbox", branch
 console.log("read tools allowlist PASS");
 
 // ---- 読み取り専用であること: 認証以外の呼び出しはすべて GET で、監査ログも書かない ----
-assert.ok(calls.length > 0);
-for (const c of calls) {
+assert.ok(allCalls.length > 0);
+for (const c of allCalls) {
   if (c.url.includes("/access_tokens")) continue;
   assert.equal(c.method, "GET", `read tools must only GET: ${c.url}`);
 }
@@ -434,5 +495,13 @@ const routedIssue = await handleMcp(env, mcpReq({
 assert.equal(routedIssue.result.isError, undefined);
 assert.equal(JSON.parse(routedIssue.result.content[0].text).number, 7);
 console.log("handleMcp route PASS");
+
+// ---- 読み取り専用であること (再確認): ルーティング経由も含め全呼び出しが GET のみ ----
+for (const c of allCalls) {
+  if (c.url.includes("/access_tokens")) continue;
+  assert.equal(c.method, "GET", `read tools must only GET: ${c.url}`);
+}
+assert.equal(auditPuts.length, 0);
+console.log("read tools are read-only (all calls, GET only) PASS");
 
 console.log("read-tools test PASS (all)");

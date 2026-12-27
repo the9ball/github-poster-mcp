@@ -1695,6 +1695,15 @@ function base64ToBytes(content) {
   return bytes;
 }
 
+async function gitBlobSha1Hex(bytes) {
+  const header = new TextEncoder().encode(`blob ${bytes.length}\0`);
+  const full = new Uint8Array(header.length + bytes.length);
+  full.set(header);
+  full.set(bytes, header.length);
+  const digest = await crypto.subtle.digest("SHA-1", full);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 async function toolGetFileContents(env, args) {
   const { repo, path } = args || {};
   requireAllowedRepo(env, repo);
@@ -1716,7 +1725,10 @@ async function toolGetFileContents(env, args) {
       }
       return { name: e.name, path: e.path, type: e.type };
     });
-    return { path, ref, type: "dir", entries };
+    // ディレクトリ一覧 API は 1 ディレクトリ最大 1,000 件までしか返さない。
+    // 1,000 件に達した場合は欠けている可能性を entries_truncated で示す
+    // (ほかのツールの *_truncated 表現に合わせる)。
+    return { path, ref, type: "dir", entries, entries_truncated: entries.length >= 1000 };
   }
   if (!data || typeof data !== "object" || typeof data.type !== "string") {
     throw new Error("github file contents lookup: the response did not confirm the requested path");
@@ -1734,6 +1746,7 @@ async function toolGetFileContents(env, args) {
     // Contents API はシンボリックリンクを解決し、リンク先の内容をリンク先の
     // パスで返すことがある。応答のパスが要求パスと一致しない内容は、要求
     // パスの正確な結果として扱わず、解決先パスを示して内容を返さない。
+    // path が要求パスと同じまま返る解決形は、後段の blob SHA-1 照合で検出する。
     return {
       path, ref, type: "file",
       resolved_path: typeof data.path === "string" ? data.path : null,
@@ -1759,7 +1772,28 @@ async function toolGetFileContents(env, args) {
     // NUL バイトを含む内容はバイナリとみなし、内容は返さない。
     return { ...base, binary: true, content: null, content_omitted_reason: "the file appears to be binary" };
   }
-  return { ...base, content: new TextDecoder().decode(bytes) };
+  // シンボリックリンク解決の検出: GitHub はリンク先が通常ファイルの場合、
+  // path に要求パスをそのまま入れ、size / content はリンク先のものを返し、
+  // sha にはリンク自身の blob の SHA を入れる。そのため path の一致では
+  // 見分けられない。デコード前の生バイトから Git blob の SHA-1 を計算し、
+  // 応答 sha と一致しなければ、その内容は要求パス自身の内容ではない
+  // (リンク先の内容など) として返さない。sha が確認できない場合も返さない。
+  if (typeof data.sha !== "string" || (await gitBlobSha1Hex(bytes)) !== data.sha.toLowerCase()) {
+    return {
+      ...base, resolved_path: null, content: null,
+      content_omitted_reason: "the contents API returned content whose Git blob SHA-1 does not match the response sha (for example because the requested path is a symlink and the content belongs to its target), so the content is not returned as the requested path's content",
+    };
+  }
+  // テキストデコードで内容が無警告に変わらないようにする: BOM は保持し
+  // (ignoreBOM: true)、UTF-8 としてデコードできない場合は置換文字で
+  // ごまかさず、理由を付けて内容を省く (fatal: true)。
+  let content;
+  try {
+    content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return { ...base, content: null, content_omitted_reason: "the file content is not valid UTF-8, so the content is not returned (decoding it would silently alter the content)" };
+  }
+  return { ...base, content };
 }
 
 async function toolGetBranch(env, args) {
@@ -2089,7 +2123,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_get_pull_request_checks",
-  description: "Summarize the checks for a GitHub pull request's head commit, as this agent's GitHub App bot: the check runs (name, status, conclusion) and the combined commit status with its individual statuses (context, state). Read-only (GET only, no audit log). repo must be in the Worker's allowlist. This is a summary only: workflow run logs are not available through this tool (reading them would require the Actions permission on the GitHub App, which is not granted). Reading the summary itself requires the Checks and Commit statuses read permissions on the GitHub App, which are not included in the App's current permissions; until they are granted, calls fail with a permission error. At most 100 check runs are returned: if the head commit has more, the result reports check_runs_total_count and sets check_runs_truncated: true instead of silently omitting the rest. The same applies to the combined status's individual statuses: at most 100 are returned, with statuses_total_count and statuses_truncated: true reporting any omission. The combined state aggregates legacy commit statuses only; it does not cover check runs.",
+  description: "Summarize the checks for a GitHub pull request's head commit, as this agent's GitHub App bot: the check runs (name, status, conclusion) and the combined commit status with its individual statuses (context, state). Read-only (GET only, no audit log). repo must be in the Worker's allowlist. This is a summary only: workflow run logs are not available through this tool (reading them would require the Actions permission on the GitHub App, which is not granted). Reading the summary itself uses the Checks and Commit statuses endpoints; whether the App token can read them without additional Checks / Commit statuses permissions has not been established (these endpoints can be read without authentication on public repositories), so it will be confirmed by measuring the deployed Worker after deployment and this description updated to match the result; if the App's permissions are insufficient, calls fail with a permission error. At most 100 check runs are returned: if the head commit has more, the result reports check_runs_total_count and sets check_runs_truncated: true instead of silently omitting the rest. The same applies to the combined status's individual statuses: at most 100 are returned, with statuses_total_count and statuses_truncated: true reporting any omission. The combined state aggregates legacy commit statuses only; it does not cover check runs.",
   inputSchema: {
     type: "object",
     properties: {
@@ -2100,7 +2134,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_get_file_contents",
-  description: "Read a file in a GitHub repository, as this agent's GitHub App bot. Read-only (GET only, no audit log). repo must be in the Worker's allowlist. ref (branch, tag, or commit OID) is optional and defaults to the repository's default branch. Files larger than 262144 bytes (256 KiB) are reported with their size and sha but no content. Binary files (detected by a NUL byte) are reported as binary with no content. A directory path returns its entry list instead of content; symlinks and submodules return their target metadata. If the requested path itself resolves through a symlink, the contents API returns the target's content under the target's path; the result then reports resolved_path and omits the content instead of presenting it as the requested path's content.",
+  description: "Read a file in a GitHub repository, as this agent's GitHub App bot. Read-only (GET only, no audit log). repo must be in the Worker's allowlist. ref (branch, tag, or commit OID) is optional and defaults to the repository's default branch. Files larger than 262144 bytes (256 KiB) are reported with their size and sha but no content. Binary files (detected by a NUL byte) are reported as binary with no content. A directory path returns its entry list instead of content (at most 1000 entries; entries_truncated: true is reported when the list reaches 1000 and may be incomplete); symlinks and submodules return their target metadata. If the requested path itself resolves through a symlink, the contents API may return the target's content under the target's path (the result then reports resolved_path and omits the content), or under the requested path itself with the symlink's own blob sha; the Worker therefore also computes the Git blob SHA-1 of the returned bytes and omits the content when it does not match the response sha, instead of presenting the target's content as the requested path's content. Content that is not valid UTF-8 is omitted with a reason instead of being decoded with replacement characters, and a leading BOM is preserved.",
   inputSchema: {
     type: "object",
     properties: {
