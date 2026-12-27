@@ -41,6 +41,7 @@ let refOverride = null;
 let compareOverride = null;
 let mergeOverride = null;
 let comparisonMode = "ahead";
+let afterHeadRefRead = null;
 function jsonResponse(status, obj) {
   return { ok: status >= 200 && status < 300, status, json: async () => obj, text: async () => JSON.stringify(obj) };
 }
@@ -48,14 +49,14 @@ function comparisonPayload() {
   if (comparisonMode === "behind") {
     return {
       status: "behind", ahead_by: 0, behind_by: 1,
-      base_commit: { sha: store.branches["stack-1"] },
-      merge_base_commit: { sha: store.branches.upstream },
+      base_commit: { sha: SHA_BASE },
+      merge_base_commit: { sha: SHA_HEAD },
     };
   }
   return {
     status: "ahead", ahead_by: 1, behind_by: 0,
-    base_commit: { sha: store.branches["stack-1"] },
-    merge_base_commit: { sha: store.branches["stack-1"] },
+    base_commit: { sha: SHA_BASE },
+    merge_base_commit: { sha: SHA_BASE },
   };
 }
 globalThis.fetch = async (url, opts = {}) => {
@@ -74,16 +75,17 @@ globalThis.fetch = async (url, opts = {}) => {
     const branch = decodeURIComponent(refMatch[1]);
     const sha = store.branches[branch];
     if (!sha) return jsonResponse(404, { message: "Not Found" });
+    if (branch === "upstream" && afterHeadRefRead) { const cb = afterHeadRefRead; afterHeadRefRead = null; cb(); }
     return jsonResponse(200, { ref: `refs/heads/${branch}`, object: { sha, type: "commit" } });
   }
-  if (url === "https://api.github.com/repos/the9ball/.dotfiles/compare/stack-1...upstream" && method === "GET") {
+  if (url === `https://api.github.com/repos/the9ball/.dotfiles/compare/${SHA_BASE}...${SHA_HEAD}` && method === "GET") {
     if (compareOverride) return compareOverride();
     return jsonResponse(200, comparisonPayload());
   }
   if (url === "https://api.github.com/repos/the9ball/.dotfiles/merges" && method === "POST") {
     if (mergeOverride) return mergeOverride(JSON.parse(opts.body));
     const payload = JSON.parse(opts.body);
-    assert.deepEqual(payload, { base: "stack-1", head: "upstream" });
+    assert.deepEqual(payload, { base: "stack-1", head: SHA_HEAD });
     store.branches[payload.base] = SHA_MERGE;
     return jsonResponse(201, {
       sha: SHA_MERGE,
@@ -109,6 +111,7 @@ function resetState() {
   compareOverride = null;
   mergeOverride = null;
   comparisonMode = "ahead";
+  afterHeadRefRead = null;
 }
 
 // ---- ブランチマージ: 正常系 ----
@@ -189,6 +192,21 @@ assert.equal(compareCalls().length, 1);
 assert.equal(mergeCalls().length, 0);
 assert.equal(auditPuts.length, 0);
 console.log("merge branch idempotent PASS");
+
+// ---- ブランチマージ: 照会後にソースブランチが動いても、読み取った OID だけが対象になる ----
+resetState();
+comparisonMode = "behind";
+afterHeadRefRead = () => { store.branches.upstream = SHA_OTHER; };
+const pinned = await toolMergeBranch(envAudit, {
+  repo: "the9ball/.dotfiles", base: "stack-1", head: "upstream", expected_base_oid: SHA_BASE,
+}, props);
+assert.equal(pinned.changed, false);
+assert.equal(pinned.head_oid, SHA_HEAD);
+assert.equal(compareCalls().length, 1);
+assert.ok(compareCalls()[0].url.endsWith(`/compare/${SHA_BASE}...${SHA_HEAD}`));
+assert.equal(mergeCalls().length, 0);
+assert.equal(auditPuts.length, 0);
+console.log("merge branch source pinned PASS");
 
 // ---- ブランチマージ: 競合 (409) はそのまま返し、自動解決しない ----
 resetState();
@@ -291,6 +309,16 @@ await assert.rejects(
     repo: "the9ball/.dotfiles", base: "stack-1", head: "upstream", expected_base_oid: SHA_BASE,
   }, props),
   /did not confirm the requested branches/
+);
+compareOverride = () => jsonResponse(200, {
+  status: "behind", ahead_by: 0, behind_by: 1,
+  base_commit: { sha: SHA_BASE }, merge_base_commit: { sha: SHA_OTHER },
+});
+await assert.rejects(
+  () => toolMergeBranch(envAudit, {
+    repo: "the9ball/.dotfiles", base: "stack-1", head: "upstream", expected_base_oid: SHA_BASE,
+  }, props),
+  /did not confirm the head branch as an ancestor/
 );
 compareOverride = null;
 assert.equal(mergeCalls().length, 0);

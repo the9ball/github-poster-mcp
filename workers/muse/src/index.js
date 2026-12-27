@@ -1246,6 +1246,10 @@ async function toolChangePullRequestBase(env, args) {
 // せずそのまま返す。応答のマージコミットについて、親に変更前の base
 // 先端と head 先端が含まれることを確認してから成功とし、確認できない
 // 応答は結果不明として扱う (成功の監査ログも書かない)。
+// 取り込み元は、存在照会で読み取った head 先端 OID に固定する。
+// compare は baseOid...headOid を比較し、Merge a branch API の head
+// にもその OID を渡すため、照会後に head ブランチが動いても、対象は
+// 読み取ったコミットだけになる。
 // 残存リスク: 照合からマージまでの間に base が動く競合は防げない。
 // Merge a branch API には expected_base_oid を渡す条件がないため、
 // expected_base_oid の照合は呼び出し時点で古い前提を検出するための
@@ -1254,10 +1258,8 @@ function isCommitOid(value) {
   return typeof value === "string" && /^[0-9a-fA-F]{40}$/.test(value);
 }
 
-async function getBranchComparison(env, repo, base, head, baseOid, headOid) {
-  const encodedBase = base.split("/").map(encodeURIComponent).join("/");
-  const encodedHead = head.split("/").map(encodeURIComponent).join("/");
-  const data = await getFromGitHub(env, `/repos/${repo}/compare/${encodedBase}...${encodedHead}`, "branch comparison");
+async function getBranchComparison(env, repo, baseOid, headOid) {
+  const data = await getFromGitHub(env, `/repos/${repo}/compare/${baseOid}...${headOid}`, "branch comparison");
   const status = data && data.status;
   const aheadBy = data && data.ahead_by;
   const behindBy = data && data.behind_by;
@@ -1311,13 +1313,13 @@ async function toolMergeBranch(env, args) {
   const headOidOrNull = await getRefShaOrNull(env, repo, head);
   if (!headOidOrNull) throw new Error(`head branch not found: ${head}`);
   const headOid = headOidOrNull.toLowerCase();
-  const comparison = await getBranchComparison(env, repo, base, head, baseOid, headOid);
+  const comparison = await getBranchComparison(env, repo, baseOid, headOid);
   if (comparison.alreadyMerged) {
     // 既に取り込み済みなら何もしない (冪等)。マージ API は呼ばず、
     // 監査ログも書かない。
     return { repo, base, head, base_oid: baseOid, head_oid: headOid, merge_commit_oid: null, changed: false };
   }
-  const data = await postToGitHub(env, `/repos/${repo}/merges`, { base, head }, "branch merge");
+  const data = await postToGitHub(env, `/repos/${repo}/merges`, { base, head: headOid }, "branch merge");
   // 応答の事後確認: 応答がマージコミットそのものであり、その親に
   // 変更前の base 先端と head 先端が含まれることを確認してから成功
   // とする。確認できない応答は結果不明として返し、成功の監査ログも
@@ -1595,7 +1597,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_merge_branch",
-  description: "Merge one branch (head) into another branch (base) as this agent's GitHub App bot, for bringing upstream progress into a stacked pull request branch. repo must be in the Worker's allowlist. The repository's default branch cannot be the merge target, and base and head must be different branches that both already exist. expected_base_oid (the base branch's current head commit OID) is required, and the merge is refused when the current base head does not match it. If the head branch is already merged into the base (an ancestor of it), nothing changes and the result reports changed: false. A merge conflict (409) is returned as a conflict and is never resolved automatically. The expected OID check is not atomic: GitHub's merge API does not accept an expected head, so if the base branch moves after the check, the merge is applied to the moved base head; the check only refuses a base that had already moved when it was read.",
+  description: "Merge one branch (head) into another branch (base) as this agent's GitHub App bot, for bringing upstream progress into a stacked pull request branch. repo must be in the Worker's allowlist. The repository's default branch cannot be the merge target, and base and head must be different branches that both already exist. expected_base_oid (the base branch's current head commit OID) is required, and the merge is refused when the current base head does not match it. If the head branch is already merged into the base (an ancestor of it), nothing changes and the result reports changed: false. A merge conflict (409) is returned as a conflict and is never resolved automatically. The source is pinned to the head OID the tool read: the comparison uses that OID and the merge API is called with that OID as its head, so commits added to the source branch after the read are not merged. The base check is not atomic: the merge API does not accept an expected base OID, so if the base branch moves after the check, the merge is applied to the moved base head; the check only refuses a base that had already moved when it was read.",
   inputSchema: {
     type: "object",
     properties: {
