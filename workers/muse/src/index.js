@@ -2,8 +2,12 @@
 // エージェントは Bearer トークンで認証し、MCP tools/call 経由で GitHub への
 // コメント投稿だけを依頼する。GitHub App の秘密鍵は Worker の secret にのみ置く。
 //
-// PoC スコープ: App 1 つ (Muse) / ツール 1 本 (github_post_comment) /
+// PoC スコープ: App 1 つ (Muse) / ツール 3 本 (github_post_comment,
+// github_create_issue, github_create_pull_request) /
 // 対象リポジトリは env.ALLOWED_REPOS (カンマ区切り) の allowlist 制。
+// 作成系ツールは task_id と関与したすべての AI の申告を必須とし、
+// 本文末尾へ固定書式フッターを自動付与する (所有者判断: .dotfiles Issue #511)。
+// マージ・auto-merge・ブランチ操作は含めない。
 
 const TOKEN_CACHE = { token: null, expiresAt: 0 };
 
@@ -78,27 +82,168 @@ async function getInstallationToken(env) {
   return data.token;
 }
 
-// ---- ツール実装 ----
-async function toolPostComment(env, args) {
-  const allowed = (env.ALLOWED_REPOS || "").split(",").map((s) => s.trim()).filter(Boolean);
-  const { repo, number, body, task_id } = args || {};
-  if (!allowed.includes(repo)) throw new Error(`repo not in allowlist: ${repo}`);
-  if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
+// ---- 共通バリデーション ----
+function parseAllowlist(env) {
+  return (env.ALLOWED_REPOS || "").split(",").map((s) => s.trim()).filter(Boolean);
+}
+
+function requireAllowedRepo(env, repo) {
+  if (typeof repo !== "string" || !parseAllowlist(env).includes(repo)) {
+    throw new Error(`repo not in allowlist: ${repo}`);
+  }
+}
+
+function requireShortText(value, name, max) {
+  if (typeof value !== "string" || value.length === 0 || value.trim().length === 0 || value.length > max || /[\r\n]/.test(value)) {
+    throw new Error(`${name} must be a single-line string of 1..${max} chars`);
+  }
+}
+
+function requireTitle(title) {
+  if (typeof title !== "string" || title.trim().length === 0 || title.length > 256 || /[\r\n]/.test(title)) {
+    throw new Error("title must be a single-line string of 1..256 chars");
+  }
+}
+
+function requireBodyText(body) {
   if (typeof body !== "string" || body.length === 0 || body.length > 60000) throw new Error("body must be 1..60000 chars");
+}
+
+function requireBranchName(value, name) {
+  if (typeof value !== "string" || value.length === 0 || value.length > 255 || /\s/.test(value)) {
+    throw new Error(`${name} must be a branch name without whitespace (1..255 chars)`);
+  }
+}
+
+// 作成系ツールの必須申告: task_id と、関わったすべての AI の申告
+// (実装した AI と、委任先を含む関与した AI の一覧)。欠けた場合は作成を拒否する。
+function requireDeclaration(args) {
+  const { task_id, implemented_by, involved_ais } = args || {};
+  requireShortText(task_id, "task_id", 128);
+  requireShortText(implemented_by, "implemented_by", 200);
+  if (!Array.isArray(involved_ais) || involved_ais.length === 0 || involved_ais.length > 20) {
+    throw new Error("involved_ais must be an array of 1..20 entries");
+  }
+  for (const ai of involved_ais) requireShortText(ai, "involved_ais entry", 200);
+  // 申告の欠落防止: 実装者は関与した AI の一覧に含まれていなければならない。
+  // 含まれるかの照合は前後の空白を除いた完全一致とし、道具側で申告を書き換え (補完) はしない。
+  if (!involved_ais.some((ai) => ai.trim() === implemented_by.trim())) {
+    throw new Error("implemented_by must be included in involved_ais");
+  }
+  return { task_id, implemented_by, involved_ais };
+}
+
+// 作成系ツールが本文末尾へ自動付与する固定書式フッター。
+// task_id と申告を機械可読な key: value 行で残す (テストで書式を固定)。
+const FOOTER_MARKER = "<!-- github-poster-mcp:footer -->";
+function buildFooter(decl) {
+  return [
+    "",
+    "---",
+    "",
+    FOOTER_MARKER,
+    `task_id: ${decl.task_id}`,
+    `Implemented by: ${decl.implemented_by}`,
+    `Involved AIs: ${decl.involved_ais.join(", ")}`,
+  ].join("\n");
+}
+
+function withFooter(body, decl) {
+  // Without a blank line, "---" turns the last body line into a heading.
+  const full = body.replace(/\s+$/, "") + "\n" + buildFooter(decl);
+  if (full.length > 60000) throw new Error("body with footer must be <= 60000 chars");
+  return full;
+}
+
+// 監査ログはメタデータのみ (本文は残さない)。KV binding があれば永続化、なければ console。
+async function writeAudit(env, audit, kvId) {
+  console.log(JSON.stringify({ audit }));
+  if (env.AUDIT) { try { await env.AUDIT.put(`audit:${audit.ts}:${kvId}`, JSON.stringify(audit)); } catch (_) { /* PoC: 失敗しても投稿は成立扱い */ } }
+}
+
+async function postToGitHub(env, path, payload, what) {
   const token = await getInstallationToken(env);
-  const res = await fetch(`https://api.github.com/repos/${repo}/issues/${number}/comments`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp", "Content-Type": "application/json" },
-    body: JSON.stringify({ body }),
+  let res, data;
+  try {
+    res = await fetch(`https://api.github.com${path}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp", "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    data = await res.json();
+  } catch (e) {
+    // 送信後の通信・読み取り失敗は結果不明であり、作成済みの可能性がある。
+    // そのまま再試行すると二重に作成されるため、確認を促す文言を含める。
+    throw new Error(`github ${what}: the request was sent but the outcome is unknown (${e.message}); it may already have been created, so check before retrying`);
+  }
+  if (!res.ok) {
+    // A 5xx response does not prove that nothing was created.
+    const hint = res.status >= 500 ? "; it may already have been created, so check before retrying" : "";
+    throw new Error(`github ${what} failed: ${res.status} ${JSON.stringify(data).slice(0, 300)}${hint}`);
+  }
+  return data;
+}
+
+async function getFromGitHub(env, path, what) {
+  const token = await getInstallationToken(env);
+  const res = await fetch(`https://api.github.com${path}`, {
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp" },
   });
   const data = await res.json();
-  if (!res.ok) throw new Error(`github comment failed: ${res.status} ${JSON.stringify(data).slice(0, 300)}`);
-  // 監査ログはメタデータのみ (本文は残さない)。KV binding があれば永続化、なければ console。
-  const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "muse", repo, number, comment_id: data.id, url: data.html_url, task_id: task_id || null };
-  console.log(JSON.stringify({ audit }));
-  if (env.AUDIT) { try { await env.AUDIT.put(`audit:${audit.ts}:${data.id}`, JSON.stringify(audit)); } catch (_) { /* PoC: 失敗しても投稿は成立扱い */ } }
+  if (!res.ok) throw new Error(`github ${what} failed: ${res.status} ${JSON.stringify(data).slice(0, 300)}`);
+  return data;
+}
+
+// ---- ツール実装 ----
+async function toolPostComment(env, args) {
+  const { repo, number, body, task_id } = args || {};
+  requireAllowedRepo(env, repo);
+  if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
+  requireBodyText(body);
+  const data = await postToGitHub(env, `/repos/${repo}/issues/${number}/comments`, { body }, "comment");
+  const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "muse", tool: "github_post_comment", repo, number, comment_id: data.id, url: data.html_url, task_id: task_id || null };
+  await writeAudit(env, audit, data.id);
   return { id: data.id, url: data.html_url, user: data.user && data.user.login };
 }
+
+async function toolCreateIssue(env, args) {
+  const { repo, title, body } = args || {};
+  requireAllowedRepo(env, repo);
+  requireTitle(title);
+  requireBodyText(body);
+  const decl = requireDeclaration(args);
+  const data = await postToGitHub(env, `/repos/${repo}/issues`, { title, body: withFooter(body, decl) }, "issue creation");
+  const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "muse", tool: "github_create_issue", repo, number: data.number, issue_id: data.id, url: data.html_url, task_id: decl.task_id, implemented_by: decl.implemented_by, involved_ais: decl.involved_ais };
+  await writeAudit(env, audit, data.id);
+  return { id: data.id, number: data.number, url: data.html_url, user: data.user && data.user.login };
+}
+
+async function toolCreatePullRequest(env, args) {
+  const { repo, title, body, head, base } = args || {};
+  requireAllowedRepo(env, repo);
+  requireTitle(title);
+  requireBodyText(body);
+  requireBranchName(head, "head");
+  if (base !== undefined) requireBranchName(base, "base");
+  const decl = requireDeclaration(args);
+  let baseBranch = base;
+  if (!baseBranch) {
+    const repoData = await getFromGitHub(env, `/repos/${repo}`, "repo lookup");
+    if (typeof repoData.default_branch !== "string" || repoData.default_branch.length === 0) throw new Error("could not determine the default branch");
+    baseBranch = repoData.default_branch;
+  }
+  // PR は常に Draft で作成する (draft: true 固定)。Ready な PR の作成はこのツールでは行わない。
+  const data = await postToGitHub(env, `/repos/${repo}/pulls`, { title, body: withFooter(body, decl), head, base: baseBranch, draft: true }, "pull request creation");
+  const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "muse", tool: "github_create_pull_request", repo, number: data.number, pr_id: data.id, url: data.html_url, task_id: decl.task_id, implemented_by: decl.implemented_by, involved_ais: decl.involved_ais, head, base: baseBranch };
+  await writeAudit(env, audit, data.id);
+  return { id: data.id, number: data.number, url: data.html_url, user: data.user && data.user.login, head: data.head && data.head.ref, base: data.base && data.base.ref };
+}
+
+const DECLARATION_PROPERTIES = {
+  task_id: { type: "string", description: "task identifier recorded in the footer and the audit log" },
+  implemented_by: { type: "string", description: "the AI that implemented the work" },
+  involved_ais: { type: "array", items: { type: "string" }, description: "all AIs involved, including delegates" },
+};
 
 const TOOLS = [{
   name: "github_post_comment",
@@ -112,6 +257,34 @@ const TOOLS = [{
       task_id: { type: "string", description: "optional task identifier recorded in the audit log" },
     },
     required: ["repo", "number", "body"],
+  },
+}, {
+  name: "github_create_issue",
+  description: "Create a GitHub issue as this agent's GitHub App bot. repo must be in the Worker's allowlist. task_id and a declaration of all involved AIs are required; the tool appends them to the body as a fixed-format footer.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      title: { type: "string", description: "issue title" },
+      body: { type: "string", description: "issue body (markdown); a footer with task_id and the AI declaration is appended automatically" },
+      ...DECLARATION_PROPERTIES,
+    },
+    required: ["repo", "title", "body", "task_id", "implemented_by", "involved_ais"],
+  },
+}, {
+  name: "github_create_pull_request",
+  description: "Create a GitHub pull request as this agent's GitHub App bot. The pull request is always created as a draft (draft: true is fixed); this tool cannot create a ready-for-review pull request. repo must be in the Worker's allowlist. base defaults to the repository's default branch. task_id and a declaration of all involved AIs are required; the tool appends them to the body as a fixed-format footer. This tool never merges, enables auto-merge, or creates/deletes branches.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      title: { type: "string", description: "pull request title" },
+      body: { type: "string", description: "pull request body (markdown); a footer with task_id and the AI declaration is appended automatically" },
+      head: { type: "string", description: "head branch (must already exist; branch creation is out of scope)" },
+      base: { type: "string", description: "base branch (optional; defaults to the repository's default branch)" },
+      ...DECLARATION_PROPERTIES,
+    },
+    required: ["repo", "title", "body", "head", "task_id", "implemented_by", "involved_ais"],
   },
 }];
 
@@ -133,8 +306,11 @@ async function handleMcp(env, req) {
   if (msg.method === "tools/call") {
     const { name, arguments: args } = msg.params || {};
     try {
-      if (name !== "github_post_comment") throw new Error(`unknown tool: ${name}`);
-      const out = await toolPostComment(env, args);
+      let out;
+      if (name === "github_post_comment") out = await toolPostComment(env, args);
+      else if (name === "github_create_issue") out = await toolCreateIssue(env, args);
+      else if (name === "github_create_pull_request") out = await toolCreatePullRequest(env, args);
+      else throw new Error(`unknown tool: ${name}`);
       return jsonRpcResult(msg.id, { content: [{ type: "text", text: JSON.stringify(out) }] });
     } catch (e) {
       return jsonRpcResult(msg.id, { content: [{ type: "text", text: String(e && e.message || e) }], isError: true });

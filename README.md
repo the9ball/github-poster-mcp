@@ -11,7 +11,12 @@
 - Worker が JWT (RS256) 署名 → installation token 発行 → GitHub API 投稿を行う。
   GitHub の秘密鍵は PKCS#1 形式で配布されるため、WebCrypto 用に PKCS#8 へ変換する
   ロジックを内蔵 (workers/muse/test/keyconv.test.mjs で検証済み)。
-- ガード: 投稿先リポジトリは ALLOWED_REPOS の allowlist 制。ツールはコメント投稿のみ。
+- ガード: 投稿先リポジトリは ALLOWED_REPOS の allowlist 制。Muse 用 Worker のツールは
+  コメント投稿と Issue / PR 作成のみで、マージ・auto-merge・ブランチ操作は含まない。
+  作成系ツールは task_id と関与したすべての AI の申告 (implemented_by / involved_ais) が
+  必須で、本文末尾に固定書式フッターを自動付与する。申告は空白のみの値を拒否し、
+  implemented_by が involved_ais に含まれることまで検証する (道具側での補完はしない)。
+  PR 作成は常に Draft (draft: true 固定) で、Ready な PR は作成しない。
 - 監査ログ: 依頼元・repo・番号・コメント ID・task_id・時刻のメタデータのみ (本文なし)。
   AUDIT KV binding があれば永続化、なければ console ログ。
 
@@ -50,6 +55,7 @@
 ## 未決・PoC の範囲外
 
 - 複数 App / 複数エージェント対応 (トークン→App の対応表化)。
-- レビュー提出 (Reviews API) ツール、Issue 作成ツール等の追加。
+- レビュー提出 (Reviews API) ツール等の追加。
+- Dot 用 Worker への作成ツール (Issue / PR) の展開 (R2 対応後)。
 - 中継用 Worker (Issue #475) とは分離したままにし、共通部品は将来このリポジトリ
   (本番化時は the9ball/.dotfiles の tools/ へ移設) で共有する。
