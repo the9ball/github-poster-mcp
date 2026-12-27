@@ -34,6 +34,8 @@ const SHA_THIRD = "c".repeat(40);
 const SHA_FILE = "f".repeat(40);
 const SHA_MANY = "9".repeat(40);
 const SHA_NOTOTAL = "8".repeat(40);
+const SHA_STATUS_MANY = "7".repeat(40);
+const SHA_STATUS_NOTOTAL = "6".repeat(40);
 
 const sha256 = (s) => createHash("sha256").update(s).digest("hex");
 const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
@@ -58,6 +60,8 @@ const PR_15 = { ...PR_11, id: 1500, number: 15, head: { ref: "broken-checks", sh
 const PR_16 = { ...PR_11, id: 1600, number: 16, head: { ref: "broken-status", sha: SHA_THIRD } };
 const PR_17 = { ...PR_11, id: 1700, number: 17, head: { ref: "many-checks", sha: SHA_MANY } };
 const PR_18 = { ...PR_11, id: 1800, number: 18, head: { ref: "no-total-count", sha: SHA_NOTOTAL } };
+const PR_19 = { ...PR_11, id: 1900, number: 19, head: { ref: "many-statuses", sha: SHA_STATUS_MANY } };
+const PR_20 = { ...PR_11, id: 2000, number: 20, head: { ref: "no-status-total", sha: SHA_STATUS_NOTOTAL } };
 
 const calls = [];
 function jsonResponse(status, obj) {
@@ -78,12 +82,14 @@ globalThis.fetch = async (url, opts = {}) => {
   if (url === `${R}/pulls/16`) return jsonResponse(200, PR_16);
   if (url === `${R}/pulls/17`) return jsonResponse(200, PR_17);
   if (url === `${R}/pulls/18`) return jsonResponse(200, PR_18);
+  if (url === `${R}/pulls/19`) return jsonResponse(200, PR_19);
+  if (url === `${R}/pulls/20`) return jsonResponse(200, PR_20);
   if (url.startsWith(`${R}/pulls/`)) return jsonResponse(404, { message: "Not Found" });
   if (url.startsWith(`${R}/issues/7/comments`)) {
-    // API は direction=desc で新しい順に返す
+    // API は常に古い順 (昇順) で返す
     return jsonResponse(200, [
-      { id: 102, html_url: "https://example.invalid/c102", user: { login: "dot" }, body: "second comment", created_at: "2026-01-02T00:00:00Z", updated_at: "2026-01-02T00:00:00Z" },
       { id: 101, html_url: "https://example.invalid/c101", user: { login: "the9ball" }, body: "first comment", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" },
+      { id: 102, html_url: "https://example.invalid/c102", user: { login: "dot" }, body: "second comment", created_at: "2026-01-02T00:00:00Z", updated_at: "2026-01-02T00:00:00Z" },
     ]);
   }
   if (url.startsWith(`${R}/issues/12/comments`)) {
@@ -92,6 +98,15 @@ globalThis.fetch = async (url, opts = {}) => {
     ]);
   }
   if (url.startsWith(`${R}/issues/14/comments`)) return jsonResponse(200, { message: "not a list" });
+  if (url.startsWith(`${R}/issues/21/comments`)) {
+    // 250 件を 100 件ずつ 3 ページで返す (常に古い順)
+    const page = Number(new URL(url).searchParams.get("page") || "1");
+    const all = Array.from({ length: 250 }, (_, i) => ({
+      id: 1001 + i, html_url: `https://example.invalid/c${1001 + i}`, user: { login: "the9ball" },
+      body: `comment ${i + 1}`, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z",
+    }));
+    return jsonResponse(200, all.slice((page - 1) * 100, page * 100));
+  }
   if (url.startsWith(`${R}/issues/`)) return jsonResponse(404, { message: "Not Found" });
   if (url === `${R}/commits/${SHA_HEAD}/check-runs?per_page=100`) {
     return jsonResponse(200, {
@@ -114,14 +129,22 @@ globalThis.fetch = async (url, opts = {}) => {
     });
   }
   if (url === `${R}/commits/${SHA_NOTOTAL}/check-runs?per_page=100`) return jsonResponse(200, { check_runs: [] });
-  if (url === `${R}/commits/${SHA_MANY}/status`) {
-    return jsonResponse(200, { state: "pending", sha: SHA_MANY, statuses: [] });
+  if (url === `${R}/commits/${SHA_MANY}/status?per_page=100`) {
+    return jsonResponse(200, { state: "pending", sha: SHA_MANY, total_count: 0, statuses: [] });
   }
-  if (url === `${R}/commits/${SHA_HEAD}/status`) {
-    return jsonResponse(200, { state: "success", sha: SHA_HEAD, statuses: [{ context: "ci/tests", state: "success" }] });
+  if (url === `${R}/commits/${SHA_HEAD}/status?per_page=100`) {
+    return jsonResponse(200, { state: "success", sha: SHA_HEAD, total_count: 1, statuses: [{ context: "ci/tests", state: "success" }] });
   }
-  if (url === `${R}/commits/${SHA_THIRD}/status`) {
-    return jsonResponse(200, { state: "success", sha: SHA_OTHER, statuses: [] });
+  if (url === `${R}/commits/${SHA_THIRD}/status?per_page=100`) {
+    return jsonResponse(200, { state: "success", sha: SHA_OTHER, total_count: 0, statuses: [] });
+  }
+  if (url === `${R}/commits/${SHA_STATUS_MANY}/check-runs?per_page=100`) return jsonResponse(200, { total_count: 0, check_runs: [] });
+  if (url === `${R}/commits/${SHA_STATUS_MANY}/status?per_page=100`) {
+    return jsonResponse(200, { state: "pending", sha: SHA_STATUS_MANY, total_count: 150, statuses: [{ context: "ci/tests", state: "success" }] });
+  }
+  if (url === `${R}/commits/${SHA_STATUS_NOTOTAL}/check-runs?per_page=100`) return jsonResponse(200, { total_count: 0, check_runs: [] });
+  if (url === `${R}/commits/${SHA_STATUS_NOTOTAL}/status?per_page=100`) {
+    return jsonResponse(200, { state: "success", sha: SHA_STATUS_NOTOTAL, statuses: [] });
   }
   if (url.startsWith(`${R}/contents/docs/hello.txt`)) {
     return jsonResponse(200, { type: "file", encoding: "base64", content: b64("hello world\n"), size: 12, sha: SHA_FILE, name: "hello.txt", path: "docs/hello.txt" });
@@ -138,6 +161,10 @@ globalThis.fetch = async (url, opts = {}) => {
       { name: "hello.txt", path: "docs/hello.txt", type: "file" },
       { name: "sub", path: "docs/sub", type: "dir" },
     ]);
+  }
+  if (url.startsWith(`${R}/contents/alias.txt`)) {
+    // シンボリックリンク解決後の応答: 内容はリンク先のパスで返る
+    return jsonResponse(200, { type: "file", encoding: "base64", content: b64("hello world\n"), size: 12, sha: SHA_FILE, name: "hello.txt", path: "docs/hello.txt" });
   }
   if (url.startsWith(`${R}/contents/link.txt`)) {
     return jsonResponse(200, { type: "symlink", target: "docs/hello.txt", sha: SHA_FILE, name: "link.txt", path: "link.txt" });
@@ -211,15 +238,31 @@ console.log("get pull request not a PR PASS");
 resetCalls();
 const list = await toolListIssueComments(envAudit, { repo: "the9ball/.dotfiles", number: 7 });
 assert.equal(list.count, 2);
+assert.equal(list.total_count, 2);
+assert.equal(list.truncated, false);
 assert.equal(list.limit, 30);
 assert.deepEqual(list.comments.map((c) => c.id), [101, 102]);
 assert.equal(list.comments[0].body, "first comment");
 assert.equal(list.comments[0].body_truncated, false);
-assert.ok(calls[0].url.includes("direction=desc"), "fetch uses desc to get the most recent comments");
-const limited = await toolListIssueComments(env, { repo: "the9ball/.dotfiles", number: 7, limit: 5 });
-assert.equal(limited.limit, 5);
-assert.ok(calls.some((c) => c.url.includes("per_page=5")), "limit is passed as per_page");
+assert.ok(calls[0].url.includes("per_page=100") && calls[0].url.includes("page=1"), "fetch pages through the comments in ascending order");
+assert.ok(!calls[0].url.includes("direction"), "no direction parameter is sent (the endpoint ignores it)");
+const limited = await toolListIssueComments(env, { repo: "the9ball/.dotfiles", number: 7, limit: 1 });
+assert.equal(limited.limit, 1);
+assert.equal(limited.count, 1);
+assert.equal(limited.total_count, 2);
+assert.equal(limited.truncated, true);
+assert.deepEqual(limited.comments.map((c) => c.id), [102]);
 console.log("list issue comments PASS");
+
+// ---- list_issue_comments: 総数が limit を超えても直近を時系列順で返す (ページング回帰) ----
+resetCalls();
+const paged = await toolListIssueComments(env, { repo: "the9ball/.dotfiles", number: 21, limit: 30 });
+assert.equal(paged.total_count, 250);
+assert.equal(paged.count, 30);
+assert.equal(paged.truncated, true);
+assert.deepEqual(paged.comments.map((c) => c.id), Array.from({ length: 30 }, (_, i) => 1221 + i));
+assert.equal(calls.filter((c) => c.url.includes("/issues/21/comments")).length, 3);
+console.log("list issue comments paging PASS");
 
 // ---- list_issue_comments: 長い本文は切り詰めて示す ----
 const longList = await toolListIssueComments(env, { repo: "the9ball/.dotfiles", number: 12 });
@@ -245,6 +288,8 @@ assert.deepEqual(checks.check_runs, [
 assert.deepEqual(checks.statuses, [{ context: "ci/tests", state: "success" }]);
 assert.equal(checks.check_runs_total_count, 2);
 assert.equal(checks.check_runs_truncated, false);
+assert.equal(checks.statuses_total_count, 1);
+assert.equal(checks.statuses_truncated, false);
 console.log("get pull request checks PASS");
 
 // ---- get_pull_request_checks: 100 件超は切り詰めを明示する ----
@@ -253,6 +298,20 @@ assert.equal(manyChecks.check_runs.length, 2);
 assert.equal(manyChecks.check_runs_total_count, 150);
 assert.equal(manyChecks.check_runs_truncated, true);
 console.log("get pull request checks truncation PASS");
+
+// ---- get_pull_request_checks: statuses の切り詰めも明示する ----
+const manyStatuses = await toolGetPullRequestChecks(env, { repo: "the9ball/.dotfiles", number: 19 });
+assert.equal(manyStatuses.statuses.length, 1);
+assert.equal(manyStatuses.statuses_total_count, 150);
+assert.equal(manyStatuses.statuses_truncated, true);
+console.log("get pull request checks statuses truncation PASS");
+
+// ---- get_pull_request_checks: statuses の total_count が確認できない応答は拒否する ----
+await assert.rejects(
+  () => toolGetPullRequestChecks(env, { repo: "the9ball/.dotfiles", number: 20 }),
+  /did not confirm the total number of statuses/
+);
+console.log("get pull request checks statuses total count PASS");
 
 // ---- get_pull_request_checks: total_count が確認できない応答は拒否する ----
 await assert.rejects(
@@ -311,6 +370,14 @@ const link = await toolGetFileContents(env, { repo: "the9ball/.dotfiles", path: 
 assert.equal(link.type, "symlink");
 assert.equal(link.target, "docs/hello.txt");
 console.log("get file contents dir / symlink PASS");
+
+// ---- get_file_contents: 応答パスが要求パスと違う場合は内容を返さない ----
+const alias = await toolGetFileContents(env, { repo: "the9ball/.dotfiles", path: "alias.txt" });
+assert.equal(alias.type, "file");
+assert.equal(alias.content, null);
+assert.equal(alias.resolved_path, "docs/hello.txt");
+assert.match(alias.content_omitted_reason, /resolved the requested path/);
+console.log("get file contents resolved path PASS");
 
 // ---- get_file_contents: 存在しないパスと不正なパス ----
 await assert.rejects(

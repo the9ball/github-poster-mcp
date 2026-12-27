@@ -1241,34 +1241,44 @@ async function toolListIssueComments(env, args, props) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
     throw new Error("limit must be an integer of 1..100");
   }
-  // 取得は新しい順 (direction=desc) で直近 limit 件を取り、返却時は
-  // 会話の流れどおり時系列順 (古い順) へ並べ直す。本文が上限を超える
-  // コメントは切り詰め、切り詰めた旨 (body_truncated) を示す。
-  const data = await githubRequest(
-    env, "GET",
-    `/repos/${repo}/issues/${number}/comments?per_page=${limit}&sort=created&direction=desc`,
-    undefined, "comment list lookup"
-  );
-  if (!Array.isArray(data)) throw new Error("github comment list lookup: the response was not a list");
-  const comments = [];
-  for (const c of data) {
-    if (!c || typeof c.id !== "number") {
-      throw new Error("github comment list lookup: the response included an entry without a valid id");
+  // コメント一覧 API は古い順 (昇順) 固定で、sort / direction パラメータは
+  // 効かない。そのため直近 limit 件を取るには全ページを昇順にたどって集め、
+  // 末尾から切り出す。返却は会話の流れどおり時系列順 (古い順) のまま。
+  // 総数 (total_count) と、古い側を切り捨てたか (truncated) を明示する。
+  // 本文が上限を超えるコメントは切り詰め、切り詰めた旨 (body_truncated) を示す。
+  const PER_PAGE = 100;
+  const MAX_PAGES = 100;
+  const all = [];
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    const data = await githubRequest(
+      env, "GET",
+      `/repos/${repo}/issues/${number}/comments?per_page=${PER_PAGE}&page=${page}`,
+      undefined, "comment list lookup"
+    );
+    if (!Array.isArray(data)) throw new Error("github comment list lookup: the response was not a list");
+    for (const c of data) {
+      if (!c || typeof c.id !== "number") {
+        throw new Error("github comment list lookup: the response included an entry without a valid id");
+      }
+      const rawBody = typeof c.body === "string" ? c.body : "";
+      const bodyTruncated = rawBody.length > MAX_COMMENT_BODY_CHARS;
+      all.push({
+        id: c.id,
+        url: c.html_url || null,
+        author: readAuthorLogin(c),
+        created_at: c.created_at || null,
+        updated_at: c.updated_at || null,
+        body: bodyTruncated ? rawBody.slice(0, MAX_COMMENT_BODY_CHARS) : rawBody,
+        body_truncated: bodyTruncated,
+      });
     }
-    const rawBody = typeof c.body === "string" ? c.body : "";
-    const truncated = rawBody.length > MAX_COMMENT_BODY_CHARS;
-    comments.push({
-      id: c.id,
-      url: c.html_url || null,
-      author: readAuthorLogin(c),
-      created_at: c.created_at || null,
-      updated_at: c.updated_at || null,
-      body: truncated ? rawBody.slice(0, MAX_COMMENT_BODY_CHARS) : rawBody,
-      body_truncated: truncated,
-    });
+    if (data.length < PER_PAGE) break;
+    if (page === MAX_PAGES) {
+      throw new Error("github comment list lookup: the comment list exceeded the maximum number of pages");
+    }
   }
-  comments.reverse();
-  return { number, count: comments.length, limit, comments };
+  const comments = all.slice(-limit);
+  return { number, count: comments.length, total_count: all.length, truncated: all.length > comments.length, limit, comments };
 }
 
 async function toolGetPullRequestChecks(env, args, props) {
@@ -1297,7 +1307,7 @@ async function toolGetPullRequestChecks(env, args, props) {
     throw new Error("github check runs lookup: the response did not confirm the total number of check runs");
   }
   const checkRunsTruncated = checkRunsTotal > checkRuns.length;
-  const statusData = await githubRequest(env, "GET", `/repos/${repo}/commits/${headSha}/status`, undefined, "combined status lookup");
+  const statusData = await githubRequest(env, "GET", `/repos/${repo}/commits/${headSha}/status?per_page=100`, undefined, "combined status lookup");
   if (!statusData || typeof statusData.sha !== "string" ||
       statusData.sha.toLowerCase() !== headSha.toLowerCase() || !Array.isArray(statusData.statuses)) {
     throw new Error("github combined status lookup: the response did not confirm the requested commit and its statuses");
@@ -1308,6 +1318,15 @@ async function toolGetPullRequestChecks(env, args, props) {
     }
     return { context: s.context, state: s.state };
   });
+  // statuses は先頭 100 件までしか取得しない。check runs と同じく総数
+  // (total_count) と突き合わせ、切り詰めた場合は statuses_truncated で示す。
+  // 総数が確認できない応答は拒否する。なお combined state は従来型の
+  // commit status だけを集約したもので、check runs 全体を表すわけではない。
+  const statusesTotal = statusData.total_count;
+  if (!Number.isInteger(statusesTotal) || statusesTotal < 0 || statusesTotal < statuses.length) {
+    throw new Error("github combined status lookup: the response did not confirm the total number of statuses");
+  }
+  const statusesTruncated = statusesTotal > statuses.length;
   return {
     number,
     head_sha: headSha,
@@ -1316,6 +1335,8 @@ async function toolGetPullRequestChecks(env, args, props) {
     check_runs_total_count: checkRunsTotal,
     check_runs_truncated: checkRunsTruncated,
     statuses,
+    statuses_total_count: statusesTotal,
+    statuses_truncated: statusesTruncated,
   };
 }
 
@@ -1366,6 +1387,18 @@ async function toolGetFileContents(env, args, props) {
   }
   if (data.type !== "file") {
     throw new Error(`github file contents lookup: unsupported entry type: ${data.type}`);
+  }
+  if (data.path !== path) {
+    // Contents API はシンボリックリンクを解決し、リンク先の内容をリンク先の
+    // パスで返すことがある。応答のパスが要求パスと一致しない内容は、要求
+    // パスの正確な結果として扱わず、解決先パスを示して内容を返さない。
+    return {
+      path, ref, type: "file",
+      resolved_path: typeof data.path === "string" ? data.path : null,
+      sha: typeof data.sha === "string" ? data.sha : null,
+      content: null,
+      content_omitted_reason: "the contents API resolved the requested path to a different path (for example through a symlink), so the content is not returned as the requested path's content",
+    };
   }
   if (typeof data.size !== "number") {
     throw new Error("github file contents lookup: the response did not include the file size");
@@ -1625,7 +1658,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_list_issue_comments",
-  description: "List the most recent comments on a GitHub issue or pull request (the issue comments endpoint covers both), as this agent's GitHub App bot. Read-only (GET only, no audit log). repo must be in the Worker's allowlist. limit (1..100, default 30) caps how many of the most recent comments are fetched; the result returns them in chronological order (oldest first). A comment body longer than 4000 chars is truncated and marked with body_truncated: true.",
+  description: "List the most recent comments on a GitHub issue or pull request (the issue comments endpoint covers both), as this agent's GitHub App bot. Read-only (GET only, no audit log). repo must be in the Worker's allowlist. The comments endpoint always returns comments oldest first, so the Worker pages through all of them and keeps the most recent ones: limit (1..100, default 30) caps how many of the most recent comments are returned, in chronological order (oldest first). The result reports total_count and sets truncated: true when older comments were omitted. A comment body longer than 4000 chars is truncated and marked with body_truncated: true.",
   inputSchema: {
     type: "object",
     properties: {
@@ -1637,7 +1670,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_get_pull_request_checks",
-  description: "Summarize the checks for a GitHub pull request's head commit, as this agent's GitHub App bot: the check runs (name, status, conclusion) and the combined commit status with its individual statuses (context, state). Read-only (GET only, no audit log). repo must be in the Worker's allowlist. This is a summary only: workflow run logs are not available through this tool (reading them would require the Actions permission on the GitHub App, which is not granted). Reading the summary itself requires the Checks and Commit statuses read permissions on the GitHub App, which are not included in the App's current permissions; until they are granted, calls fail with a permission error. At most 100 check runs are returned: if the head commit has more, the result reports check_runs_total_count and sets check_runs_truncated: true instead of silently omitting the rest.",
+  description: "Summarize the checks for a GitHub pull request's head commit, as this agent's GitHub App bot: the check runs (name, status, conclusion) and the combined commit status with its individual statuses (context, state). Read-only (GET only, no audit log). repo must be in the Worker's allowlist. This is a summary only: workflow run logs are not available through this tool (reading them would require the Actions permission on the GitHub App, which is not granted). Reading the summary itself requires the Checks and Commit statuses read permissions on the GitHub App, which are not included in the App's current permissions; until they are granted, calls fail with a permission error. At most 100 check runs are returned: if the head commit has more, the result reports check_runs_total_count and sets check_runs_truncated: true instead of silently omitting the rest. The same applies to the combined status's individual statuses: at most 100 are returned, with statuses_total_count and statuses_truncated: true reporting any omission. The combined state aggregates legacy commit statuses only; it does not cover check runs.",
   inputSchema: {
     type: "object",
     properties: {
@@ -1648,7 +1681,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_get_file_contents",
-  description: "Read a file in a GitHub repository, as this agent's GitHub App bot. Read-only (GET only, no audit log). repo must be in the Worker's allowlist. ref (branch, tag, or commit OID) is optional and defaults to the repository's default branch. Files larger than 262144 bytes (256 KiB) are reported with their size and sha but no content. Binary files (detected by a NUL byte) are reported as binary with no content. A directory path returns its entry list instead of content; symlinks and submodules return their target metadata.",
+  description: "Read a file in a GitHub repository, as this agent's GitHub App bot. Read-only (GET only, no audit log). repo must be in the Worker's allowlist. ref (branch, tag, or commit OID) is optional and defaults to the repository's default branch. Files larger than 262144 bytes (256 KiB) are reported with their size and sha but no content. Binary files (detected by a NUL byte) are reported as binary with no content. A directory path returns its entry list instead of content; symlinks and submodules return their target metadata. If the requested path itself resolves through a symlink, the contents API returns the target's content under the target's path; the result then reports resolved_path and omits the content instead of presenting it as the requested path's content.",
   inputSchema: {
     type: "object",
     properties: {
