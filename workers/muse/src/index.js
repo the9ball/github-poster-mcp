@@ -85,6 +85,28 @@ async function getInstallationToken(env) {
   return data.token;
 }
 
+// ---- App bot の同一性 (Co-Authored-By の除外判定に使う) ----
+// 除外は「[bot] なら何でも」ではなく、author である App bot 本人の正確な
+// 同一性 (ログイン名と noreply メールアドレス) に限る。他の bot の関与を
+// 落とさないため、同一性は GitHub API で確定させる。
+const BOT_CACHE = { identity: null };
+async function getBotIdentity(env) {
+  if (BOT_CACHE.identity) return BOT_CACHE.identity;
+  const jwt = await signJwt(env);
+  const headers = { Authorization: `Bearer ${jwt}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp" };
+  const appRes = await fetch("https://api.github.com/app", { headers });
+  if (!appRes.ok) throw new Error(`app lookup failed: ${appRes.status}`);
+  const app = await appRes.json();
+  if (!app || typeof app.slug !== "string" || app.slug.length === 0) throw new Error("could not determine the app slug");
+  const login = `${app.slug}[bot]`;
+  const userRes = await fetch(`https://api.github.com/users/${encodeURIComponent(login)}`, { headers });
+  if (!userRes.ok) throw new Error(`bot user lookup failed: ${userRes.status}`);
+  const user = await userRes.json();
+  if (!user || typeof user.id !== "number") throw new Error("could not determine the bot user id");
+  BOT_CACHE.identity = { name: login, email: `${user.id}+${login}@users.noreply.github.com` };
+  return BOT_CACHE.identity;
+}
+
 // ---- 共通バリデーション ----
 function parseAllowlist(env) {
   return (env.ALLOWED_REPOS || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -113,8 +135,11 @@ function requireBodyText(body) {
 }
 
 function requireBranchName(value, name) {
-  if (typeof value !== "string" || value.length === 0 || value.length > 255 || /\s/.test(value)) {
-    throw new Error(`${name} must be a branch name without whitespace (1..255 chars)`);
+  // 完全修飾名 (refs/heads/... 等) は受け付けない。GraphQL は修飾名も受理する
+  // ため、素のブランチ名だけに限らないと、デフォルトブランチ等の照合を
+  // 別表記で抜けられてしまう。
+  if (typeof value !== "string" || value.length === 0 || value.length > 255 || /\s/.test(value) || value.startsWith("refs/")) {
+    throw new Error(`${name} must be an unqualified branch name without whitespace (1..255 chars)`);
   }
 }
 
@@ -189,8 +214,13 @@ async function postToGitHub(env, path, payload, what) {
 
 // GraphQL 呼び出し。REST と同じく、送信後の結果不明な失敗は
 // 「作成済みの可能性があるため再試行前に確認する」旨を含めて返す。
-// GraphQL が 200 で errors を返した場合は、GitHub が処理を拒否した
-// (作成されていない) ことが確定する失敗として扱う。
+// 確定した拒否と結果不明は区別する:
+// - data キー自体がない errors 応答は、実行前に拒否された (検証エラー等)
+//   確定した失敗として扱う。
+// - data が null で errors がある場合や、data と errors が同時にある場合は、
+//   作成されたかどうかを応答だけでは判断できないため結果不明として扱う
+//   (data がある場合は呼び出し側の検証に委ねる)。
+// - data の欠落した応答も結果不明として扱う。
 async function graphqlToGitHub(env, query, variables, what) {
   const token = await getInstallationToken(env);
   let res, data;
@@ -208,10 +238,22 @@ async function graphqlToGitHub(env, query, variables, what) {
     const hint = res.status >= 500 ? "; it may already have been created, so check before retrying" : "";
     throw new Error(`github ${what} failed: ${res.status} ${JSON.stringify(data).slice(0, 300)}${hint}`);
   }
-  if (data && Array.isArray(data.errors) && data.errors.length > 0) {
-    throw new Error(`github ${what} failed: ${data.errors.map((e) => e.message).join("; ").slice(0, 300)}`);
+  const errors = data && Array.isArray(data.errors) && data.errors.length > 0 ? data.errors : null;
+  const payload = data && typeof data === "object" && "data" in data ? data.data : undefined;
+  if (errors) {
+    const messages = errors.map((e) => e.message).join("; ").slice(0, 300);
+    if (payload === undefined) {
+      throw new Error(`github ${what} failed: ${messages}`);
+    }
+    if (payload === null) {
+      throw new Error(`github ${what}: the request was sent but the outcome is unknown (${messages}); it may already have been created, so check before retrying`);
+    }
+    return payload;
   }
-  return data && data.data;
+  if (payload === undefined || payload === null) {
+    throw new Error(`github ${what}: the request was sent but the outcome is unknown (the response had no data); it may already have been created, so check before retrying`);
+  }
+  return payload;
 }
 
 async function getFromGitHub(env, path, what) {
@@ -287,19 +329,23 @@ function hasCoAuthorLine(text) {
   return typeof text === "string" && text.split(/\r?\n/).some((line) => /^co-authored-by\s*:/i.test(line));
 }
 
-// author である App bot 本人を指す要素は Co-Authored-By から除く。
-// bot の noreply メールアドレス、または [bot] で終わる名前で判定する。
-function isBotCoAuthor(entry) {
-  const m = entry.match(/<([^<>]*)>\s*$/);
-  const email = m ? m[1] : "";
-  const name = entry.replace(/<[^<>]*>\s*$/, "").trim();
-  return /\[bot\]$/.test(name) || /\[bot\]@users\.noreply\.github\.com$/.test(email);
+// author である App bot 本人を指す要素だけを Co-Authored-By から除く。
+// 除外は bot の正確な同一性 (名前とメールアドレスの両方が一致) の場合に
+// 限る。他の bot の関与は落とさない。
+function isAuthorBot(entry, botIdentity) {
+  if (!botIdentity) return false;
+  const m = entry.trim().match(/^([^<>]+)<([^<>]+)>$/);
+  if (!m) return false;
+  return m[1].trim() === botIdentity.name && m[2].trim() === botIdentity.email;
 }
 
 // コミットメッセージの組み立て: headline + (body) + Co-Authored-By トレーラー。
-// トレーラーは申告 (involved_ais) から道具側が生成する。
-function commitMessageParts(headline, body, decl) {
-  const trailers = decl.involved_ais.filter((e) => !isBotCoAuthor(e)).map((e) => `Co-Authored-By: ${e}`);
+// トレーラーは申告 (involved_ais) から道具側が生成する (要素は trim して使う)。
+function commitMessageParts(headline, body, decl, botIdentity) {
+  const trailers = decl.involved_ais
+    .map((e) => e.trim())
+    .filter((e) => !isAuthorBot(e, botIdentity))
+    .map((e) => `Co-Authored-By: ${e}`);
   let fullBody = typeof body === "string" ? body.replace(/\s+$/, "") : "";
   if (trailers.length > 0) fullBody = fullBody ? `${fullBody}\n\n${trailers.join("\n")}` : trailers.join("\n");
   return { headline, body: fullBody };
@@ -313,6 +359,13 @@ function requireRepoPath(value, name) {
 }
 
 const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+// 1 ファイルあたりの上限 (デコード後のバイト数)。createCommitOnBranch で
+// 扱える範囲に収め、巨大な内容の送信を入り口で止める。
+const MAX_FILE_BYTES = 1024 * 1024;
+function base64DecodedLength(s) {
+  const padding = s.endsWith("==") ? 2 : s.endsWith("=") ? 1 : 0;
+  return Math.floor(s.length / 4) * 3 - padding;
+}
 function requireFileChanges(args) {
   const additions = args.additions === undefined ? [] : args.additions;
   const deletions = args.deletions === undefined ? [] : args.deletions;
@@ -324,6 +377,7 @@ function requireFileChanges(args) {
     if (!a || typeof a !== "object") throw new Error(`additions[${i}] must be an object with path and contents`);
     requireRepoPath(a.path, `additions[${i}].path`);
     if (typeof a.contents !== "string" || !BASE64_RE.test(a.contents)) throw new Error(`additions[${i}].contents must be base64`);
+    if (base64DecodedLength(a.contents) > MAX_FILE_BYTES) throw new Error(`additions[${i}].contents exceeds the per-file limit of ${MAX_FILE_BYTES} bytes (decoded)`);
     // createCommitOnBranch にはモード指定の項目がない。通常ファイル (100644)
     // 以外 (実行権限付きファイルの追加やモード変更) はこの道具では扱わない。
     if (a.mode !== undefined && String(a.mode) !== "100644") {
@@ -366,11 +420,13 @@ async function toolCreateCommit(env, args) {
   const repoData = await getFromGitHub(env, `/repos/${repo}`, "repo lookup");
   if (typeof repoData.default_branch !== "string" || repoData.default_branch.length === 0) throw new Error("could not determine the default branch");
   if (branch === repoData.default_branch) throw new Error("commits to the default branch are not allowed; use a working branch");
-  const message = commitMessageParts(message_headline, message_body, decl);
+  const botIdentity = await getBotIdentity(env);
+  const message = commitMessageParts(message_headline, message_body, decl, botIdentity);
   const variables = {
     input: {
-      repositoryNameWithOwner: repo,
-      branch: { branchName: branch },
+      // CreateCommitOnBranchInput の形: repositoryNameWithOwner は
+      // branch (CommittableBranch) の中に入れる (公式スキーマどおり)。
+      branch: { repositoryNameWithOwner: repo, branchName: branch },
       expectedHeadOid: expected_head_oid,
       message,
       fileChanges: changes,
@@ -378,7 +434,7 @@ async function toolCreateCommit(env, args) {
   };
   const data = await graphqlToGitHub(env, CREATE_COMMIT_MUTATION, variables, "commit creation");
   const commit = data && data.createCommitOnBranch && data.createCommitOnBranch.commit;
-  if (!commit || typeof commit.oid !== "string") throw new Error("github commit creation failed: unexpected response");
+  if (!commit || typeof commit.oid !== "string") throw new Error("github commit creation: the request was sent but the outcome is unknown (the response did not include a commit); it may already have been created, so check before retrying");
   const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "muse", tool: "github_create_commit", repo, branch, commit_oid: commit.oid, url: commit.url, task_id: decl.task_id, implemented_by: decl.implemented_by, involved_ais: decl.involved_ais, expected_head_oid };
   await writeAudit(env, audit, commit.oid);
   return { oid: commit.oid, url: commit.url, branch };
@@ -469,7 +525,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_create_commit",
-  description: "Create a commit on an existing branch as this agent's GitHub App bot, via the GraphQL createCommitOnBranch mutation. The commit is authored by the bot and signed by GitHub (shown as Verified). repo must be in the Worker's allowlist. Commits to the repository's default branch are rejected, and expected_head_oid (the branch's current head) is required so a moved branch fails instead of being overwritten. File contents are passed base64-encoded in additions; only regular files are supported (executables and mode changes are rejected — use the conventional push path for those). Co-Authored-By trailers are generated from involved_ais (entries must be in 'Name <email>' form; the authoring bot itself is excluded), and the message must not contain Co-Authored-By lines of its own. task_id and a declaration of all involved AIs are required.",
+  description: "Create a commit on an existing branch as this agent's GitHub App bot, via the GraphQL createCommitOnBranch mutation. The commit is authored by the bot and signed by GitHub (shown as Verified). repo must be in the Worker's allowlist. Commits to the repository's default branch are rejected (branch names must be unqualified; refs/heads/... spellings are refused), and expected_head_oid (the branch's current head) is required so a moved branch fails instead of being overwritten. File contents are passed base64-encoded in additions (at most 1 MiB per file after decoding); only regular files are supported (executables and mode changes are rejected — use the conventional push path for those). For direct calls the Worker validates only what the request declares: it cannot detect a mode change relative to the branch's current tree, so mode changes must not be routed through this tool (the bundled client detects them by comparing git trees). Co-Authored-By trailers are generated from involved_ais (entries must be in 'Name <email>' form; only the authoring bot itself, matched by its exact name and email, is excluded), and the message must not contain Co-Authored-By lines of its own. task_id and a declaration of all involved AIs are required.",
   inputSchema: {
     type: "object",
     properties: {

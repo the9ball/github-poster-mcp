@@ -34,6 +34,12 @@ const defaultFetch = async (url, opts = {}) => {
   if (url.includes("/access_tokens")) {
     return jsonResponse(201, { token: "test-token", expires_at: new Date(Date.now() + 3600e3).toISOString() });
   }
+  if (url === "https://api.github.com/app" && method === "GET") {
+    return jsonResponse(200, { slug: "the9ball-muse-agent" });
+  }
+  if (url === "https://api.github.com/users/the9ball-muse-agent%5Bbot%5D" && method === "GET") {
+    return jsonResponse(200, { id: 373914496, login: "the9ball-muse-agent[bot]" });
+  }
   if (url === "https://api.github.com/graphql" && method === "POST") {
     return jsonResponse(200, { data: { createCommitOnBranch: { commit: { oid: NEW_OID, url: `https://github.com/the9ball/.dotfiles/commit/${NEW_OID}` }, ref: { name: "feat-x" } } } });
   }
@@ -54,6 +60,8 @@ const defaultFetch = async (url, opts = {}) => {
 globalThis.fetch = defaultFetch;
 
 const BOT = "the9ball-muse-agent[bot] <373914496+the9ball-muse-agent[bot]@users.noreply.github.com>";
+const BOT_IDENTITY = { name: "the9ball-muse-agent[bot]", email: "373914496+the9ball-muse-agent[bot]@users.noreply.github.com" };
+const OTHER_BOT = "the9ball-dot-agent[bot] <373933805+the9ball-dot-agent[bot]@users.noreply.github.com>";
 const DECL = {
   task_id: "TASK-1",
   implemented_by: "Muse <111+Muse@users.noreply.github.com>",
@@ -70,9 +78,9 @@ const COMMIT_ARGS = {
 };
 const graphqlCalls = () => calls.filter((c) => c.url === "https://api.github.com/graphql");
 
-// ---- Co-Authored-By の生成: author の bot は除き、申告から生成する ----
+// ---- Co-Authored-By の生成: author の bot 本人だけを除き、申告から生成する ----
 {
-  const parts = commitMessageParts("headline", "body text", DECL);
+  const parts = commitMessageParts("headline", "body text", DECL, BOT_IDENTITY);
   assert.equal(parts.headline, "headline");
   assert.equal(parts.body, [
     "body text",
@@ -81,9 +89,28 @@ const graphqlCalls = () => calls.filter((c) => c.url === "https://api.github.com
     "Co-Authored-By: ChatGPT Dot <222+dot@users.noreply.github.com>",
   ].join("\n"));
   assert.ok(!parts.body.includes("the9ball-muse-agent"), "bot itself is not a co-author");
-  const noBody = commitMessageParts("headline", undefined, DECL);
+  const noBody = commitMessageParts("headline", undefined, DECL, BOT_IDENTITY);
   assert.ok(noBody.body.startsWith("Co-Authored-By: Muse"), "trailers become the body when no body given");
   console.log("co-author generation PASS");
+}
+
+// ---- Co-Authored-By の除外は bot の正確な同一性だけに限る ----
+{
+  // 他の bot の関与は落とさない
+  const withOtherBot = commitMessageParts("h", "", { ...DECL, involved_ais: [...DECL.involved_ais, OTHER_BOT] }, BOT_IDENTITY);
+  assert.ok(withOtherBot.body.includes(`Co-Authored-By: ${OTHER_BOT}`), "another bot stays in the trailers");
+  assert.ok(!withOtherBot.body.includes("the9ball-muse-agent"), "only the author bot is excluded");
+  // 名前だけ・メールアドレスだけが一致する要素は同一性が違うので落とさない
+  const sameName = "the9ball-muse-agent[bot] <999+someone-else@users.noreply.github.com>";
+  const sameEmail = "Some Other Bot <373914496+the9ball-muse-agent[bot]@users.noreply.github.com>";
+  const nearMiss = commitMessageParts("h", "", { ...DECL, involved_ais: [DECL.involved_ais[0], sameName, sameEmail] }, BOT_IDENTITY);
+  assert.ok(nearMiss.body.includes(`Co-Authored-By: ${sameName}`), "same name, different email stays");
+  assert.ok(nearMiss.body.includes(`Co-Authored-By: ${sameEmail}`), "same email, different name stays");
+  // 要素の前後の空白は trim してからトレーラーにする (除外判定も trim 後)
+  const padded = commitMessageParts("h", "", { ...DECL, involved_ais: [`  ${DECL.involved_ais[0]}  `, ` ${BOT} `] }, BOT_IDENTITY);
+  assert.ok(padded.body.includes("Co-Authored-By: Muse <111+Muse@users.noreply.github.com>"), "entries are trimmed");
+  assert.ok(!padded.body.includes("the9ball-muse-agent"), "padded author bot entry is still excluded");
+  console.log("co-author exact-identity exclusion PASS");
 }
 
 // ---- コミット用申告: 'Name <email>' 形式の必須化 ----
@@ -103,6 +130,9 @@ assert.throws(() => requireFileChanges({ additions: [{ path: "run.sh", contents:
 assert.throws(() => requireFileChanges({ additions: [{ path: "/abs.txt", contents: b64("x") }] }), /repository-relative path/);
 assert.throws(() => requireFileChanges({ additions: [{ path: "../up.txt", contents: b64("x") }] }), /repository-relative path/);
 assert.throws(() => requireFileChanges({ additions: [{ path: "a.txt", contents: "not base64!" }] }), /base64/);
+// 1 ファイルあたりの上限 (デコード後 1 MiB) を超える内容は拒否する
+assert.throws(() => requireFileChanges({ additions: [{ path: "big.bin", contents: Buffer.alloc(1024 * 1024 + 1).toString("base64") }] }), /per-file limit/);
+assert.equal(requireFileChanges({ additions: [{ path: "ok.bin", contents: Buffer.alloc(1024 * 1024).toString("base64") }] }).additions.length, 1);
 assert.deepEqual(requireFileChanges({ additions: [{ path: "a.txt", contents: b64("x"), mode: "100644" }] }),
   { additions: [{ path: "a.txt", contents: b64("x") }], deletions: [] });
 assert.deepEqual(requireFileChanges({ deletions: ["old.txt"] }), { additions: [], deletions: [{ path: "old.txt" }] });
@@ -115,8 +145,10 @@ assert.equal(commit.oid, NEW_OID);
 assert.equal(commit.branch, "feat-x");
 assert.equal(graphqlCalls().length, 1, "one GraphQL call");
 const variables = JSON.parse(graphqlCalls()[0].opts.body).variables;
-assert.equal(variables.input.repositoryNameWithOwner, "the9ball/.dotfiles");
-assert.deepEqual(variables.input.branch, { branchName: "feat-x" });
+// CreateCommitOnBranchInput の公式スキーマ: repositoryNameWithOwner は
+// branch (CommittableBranch) の中に入り、input 直下には置かない。
+assert.deepEqual(variables.input.branch, { repositoryNameWithOwner: "the9ball/.dotfiles", branchName: "feat-x" });
+assert.equal(variables.input.repositoryNameWithOwner, undefined);
 assert.equal(variables.input.expectedHeadOid, HEAD);
 assert.equal(variables.input.message.headline, "add a file");
 assert.equal(variables.input.message.body, [
@@ -136,6 +168,9 @@ await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, expected_head
 await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, expected_head_oid: "abc123" }), /expected_head_oid/);
 await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, expected_head_oid: "z".repeat(40) }), /expected_head_oid/);
 await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, branch: "main" }), /default branch/);
+// 完全修飾名の別表記でデフォルトブランチ照合を抜けることはできない
+await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, branch: "refs/heads/main" }), /unqualified branch name/);
+await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, branch: "refs/heads/feat-x" }), /unqualified branch name/);
 await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, message_body: "x\n\nCo-Authored-By: Someone <s@o.me>" }), /must not contain Co-Authored-By/);
 await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, message_headline: "co-authored-by: Someone <s@o.me>" }), /must not contain Co-Authored-By/);
 await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, implemented_by: "Muse", involved_ais: ["Muse"] }), /'Name <email>' form/);
@@ -162,6 +197,38 @@ globalThis.fetch = async (url, opts = {}) => {
 };
 await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS),
   (e) => { assert.ok(e.message.includes("Branch has moved")); assert.ok(!e.message.includes("check before retrying")); return true; });
+// data が null で errors がある場合は、作成されたかどうか判断できない (結果不明)
+globalThis.fetch = async (url, opts = {}) => {
+  if (url === "https://api.github.com/graphql") return jsonResponse(200, { data: null, errors: [{ message: "Something went wrong" }] });
+  return defaultFetch(url, opts);
+};
+await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS), /outcome is unknown.*check before retrying/);
+// data と errors が同時にある場合も、mutation の結果が null なら結果不明
+globalThis.fetch = async (url, opts = {}) => {
+  if (url === "https://api.github.com/graphql") return jsonResponse(200, { data: { createCommitOnBranch: null }, errors: [{ message: "timed out" }] });
+  return defaultFetch(url, opts);
+};
+await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS), /outcome is unknown.*check before retrying/);
+// data の欠落した応答も結果不明
+globalThis.fetch = async (url, opts = {}) => {
+  if (url === "https://api.github.com/graphql") return jsonResponse(200, {});
+  return defaultFetch(url, opts);
+};
+await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS), /outcome is unknown.*check before retrying/);
+// data と errors が同時でも、commit が返っていれば作成は成立している
+globalThis.fetch = async (url, opts = {}) => {
+  if (url === "https://api.github.com/graphql") {
+    return jsonResponse(200, {
+      data: { createCommitOnBranch: { commit: { oid: NEW_OID, url: "https://example.invalid/commit" }, ref: { name: "feat-x" } } },
+      errors: [{ message: "partial warning" }],
+    });
+  }
+  return defaultFetch(url, opts);
+};
+{
+  const c = await toolCreateCommit(env, COMMIT_ARGS);
+  assert.equal(c.oid, NEW_OID);
+}
 globalThis.fetch = defaultFetch;
 console.log("commit unknown outcome PASS");
 
@@ -184,6 +251,7 @@ await assert.rejects(() => toolCreateBranch(env, { repo: "the9ball/.dotfiles", b
 await assert.rejects(() => toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "x", from_ref: "no-such-branch", task_id: "T" }), /from_ref branch not found/);
 await assert.rejects(() => toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "x", from_ref: "main" }), /task_id/);
 await assert.rejects(() => toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "bad branch", from_ref: "main", task_id: "T" }), /branch/);
+await assert.rejects(() => toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "refs/heads/main", from_ref: HEAD, task_id: "T" }), /unqualified branch name/);
 assert.equal(calls.filter((c) => c.url.endsWith("/git/refs")).length, 0, "no refs POST on rejection");
 console.log("create branch rejection PASS");
 
