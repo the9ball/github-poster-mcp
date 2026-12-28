@@ -4,7 +4,8 @@
 // Issue クローズ・コメント編集・PR クローズ・ブランチ削除・ラベル付与 /
 // 取り外し・ラベル作成・PR の base 変更・ブランチマージ・ブランチ先端の
 // force 更新と、Issue / PR・コメント・チェック結果・ファイル内容・
-// ブランチ先端の照会と対応範囲の照会 (読み取り専用) を依頼する。
+// ブランチ先端・Actions の実行状況とジョブログの照会と対応範囲の照会
+// (読み取り専用) を依頼する。
 // 認可サーバーはこの Worker 自身が
 // @cloudflare/workers-oauth-provider で担い、上流の本人確認は GitHub OAuth App で
 // 行う (許可ログインは env.ALLOWED_GITHUB_LOGINS のみ)。GitHub App の秘密鍵は
@@ -1463,6 +1464,225 @@ async function toolGetBranch(env, args, props) {
   return { repo, branch, oid: sha };
 }
 
+// ---- Actions の実行状況とログ (読み取り専用) ----
+// muse Worker と同じ設計 (.dotfiles Issue #511): CI の失敗調査に使う
+// 読み取り専用ツール群。書き込みは一切行わず、GitHub API の呼び出しは
+// すべて GET のみ (ログ取得のリダイレクト追随を含む) で、監査ログは
+// 書かない。応答は対象そのものであること (run / ジョブの ID、
+// リポジトリ名) を確認してから整形して返し、確認できない応答は
+// エラーにする。
+// ログ本文の読み取り上限。超過分は末尾側を返す (CI 失敗の原因は
+// ログの末尾に出ることが多いため)。
+const MAX_JOB_LOG_BYTES = 256 * 1024;
+
+function requirePositiveId(value, name) {
+  if (!Number.isInteger(value) || value <= 0) throw new Error(`${name} must be a positive integer`);
+}
+
+function readWorkflowRunSummary(data, what) {
+  if (!data || typeof data !== "object" || typeof data.id !== "number" ||
+      typeof data.status !== "string" || !isCommitOid(data.head_sha)) {
+    throw new Error(`github ${what}: the response did not confirm the workflow run`);
+  }
+  return {
+    id: data.id,
+    workflow_id: typeof data.workflow_id === "number" ? data.workflow_id : null,
+    name: typeof data.name === "string" ? data.name : null,
+    status: data.status,
+    conclusion: typeof data.conclusion === "string" ? data.conclusion : null,
+    head_branch: typeof data.head_branch === "string" ? data.head_branch : null,
+    head_sha: data.head_sha,
+    event: typeof data.event === "string" ? data.event : null,
+    run_number: typeof data.run_number === "number" ? data.run_number : null,
+    run_attempt: typeof data.run_attempt === "number" ? data.run_attempt : null,
+    created_at: data.created_at || null,
+    updated_at: data.updated_at || null,
+    url: data.html_url || null,
+  };
+}
+
+async function toolListWorkflowRuns(env, args, props) {
+  const { repo } = args || {};
+  requireAllowedRepo(env, repo);
+  const limit = args && args.limit !== undefined ? args.limit : 30;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+    throw new Error("limit must be an integer of 1..100");
+  }
+  // 一覧 API は新しい順に返す。直近 limit 件だけを 1 回の照会で取り、
+  // 総数 (total_count) と突き合わせて、欠けた場合は truncated で示す
+  // (履歴全体をページングして集めることはしない)。
+  const params = new URLSearchParams({ per_page: String(limit) });
+  if (args && args.branch !== undefined) {
+    requireBranchName(args.branch, "branch");
+    params.set("branch", args.branch);
+  }
+  if (args && args.status !== undefined) {
+    if (typeof args.status !== "string" || args.status.length > 32 || !/^[a-z_]+$/.test(args.status)) {
+      throw new Error("status must be a workflow run status or conclusion (lowercase letters and underscores, at most 32 chars)");
+    }
+    params.set("status", args.status);
+  }
+  const data = await githubRequest(env, "GET", `/repos/${repo}/actions/runs?${params.toString()}`, undefined, "workflow runs lookup");
+  if (!data || !Array.isArray(data.workflow_runs)) {
+    throw new Error("github workflow runs lookup: the response did not include a workflow run list");
+  }
+  const total = data.total_count;
+  if (!Number.isInteger(total) || total < 0 || total < data.workflow_runs.length) {
+    throw new Error("github workflow runs lookup: the response did not confirm the total number of workflow runs");
+  }
+  const runs = data.workflow_runs.map((r) => readWorkflowRunSummary(r, "workflow runs lookup"));
+  return { repo, count: runs.length, total_count: total, truncated: total > runs.length, limit, workflow_runs: runs };
+}
+
+function readWorkflowJob(data, runId, what) {
+  if (!data || typeof data !== "object" || typeof data.id !== "number" || data.run_id !== runId ||
+      typeof data.name !== "string" || typeof data.status !== "string") {
+    throw new Error(`github ${what}: the response included an invalid job entry`);
+  }
+  const stepsRaw = data.steps === undefined ? [] : data.steps;
+  if (!Array.isArray(stepsRaw)) {
+    throw new Error(`github ${what}: the response included an invalid step list`);
+  }
+  const steps = stepsRaw.map((s) => {
+    if (!s || typeof s.name !== "string" || typeof s.status !== "string") {
+      throw new Error(`github ${what}: the response included an invalid step entry`);
+    }
+    return {
+      number: typeof s.number === "number" ? s.number : null,
+      name: s.name,
+      status: s.status,
+      conclusion: typeof s.conclusion === "string" ? s.conclusion : null,
+    };
+  });
+  return {
+    id: data.id,
+    run_id: data.run_id,
+    name: data.name,
+    status: data.status,
+    conclusion: typeof data.conclusion === "string" ? data.conclusion : null,
+    started_at: data.started_at || null,
+    completed_at: data.completed_at || null,
+    steps,
+  };
+}
+
+async function toolGetWorkflowRun(env, args, props) {
+  const { repo, run_id } = args || {};
+  requireAllowedRepo(env, repo);
+  requirePositiveId(run_id, "run_id");
+  const data = await githubRequest(env, "GET", `/repos/${repo}/actions/runs/${run_id}`, undefined, "workflow run lookup");
+  if (!data || typeof data !== "object" || data.id !== run_id) {
+    throw new Error("github workflow run lookup: the response did not confirm the requested workflow run");
+  }
+  if (!data.repository || data.repository.full_name !== repo) {
+    throw new Error("github workflow run lookup: the response did not confirm the requested repository");
+  }
+  const run = readWorkflowRunSummary(data, "workflow run lookup");
+  const jobsData = await githubRequest(env, "GET", `/repos/${repo}/actions/runs/${run_id}/jobs?per_page=100`, undefined, "workflow run jobs lookup");
+  if (!jobsData || !Array.isArray(jobsData.jobs)) {
+    throw new Error("github workflow run jobs lookup: the response did not include a job list");
+  }
+  const jobsTotal = jobsData.total_count;
+  if (!Number.isInteger(jobsTotal) || jobsTotal < 0 || jobsTotal < jobsData.jobs.length) {
+    throw new Error("github workflow run jobs lookup: the response did not confirm the total number of jobs");
+  }
+  const jobs = jobsData.jobs.map((j) => readWorkflowJob(j, run_id, "workflow run jobs lookup"));
+  return { repo, run, jobs, jobs_total_count: jobsTotal, jobs_truncated: jobsTotal > jobs.length };
+}
+
+// ジョブログの取得。GitHub API は署名付き URL へのリダイレクトを返すため、
+// リダイレクトは自動追随させず、認証付きリクエストは API 側だけに送り、
+// 署名付き URL へは認証情報を付けずに取得する。再リダイレクトは追わない。
+async function fetchJobLogBytes(env, repo, jobId) {
+  const token = await getInstallationToken(env);
+  let res;
+  try {
+    res = await fetch(`https://api.github.com/repos/${repo}/actions/jobs/${jobId}/logs`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp" },
+      redirect: "manual",
+    });
+  } catch (e) {
+    throw new Error(`github job log lookup: the request failed (${e.message})`);
+  }
+  if (res.status >= 300 && res.status < 400) {
+    const location = res.headers && typeof res.headers.get === "function" ? res.headers.get("Location") : null;
+    if (!location) throw new Error("github job log lookup: the redirect response did not include a download location");
+    let parsed;
+    try {
+      parsed = new URL(location);
+    } catch {
+      throw new Error("github job log lookup: the redirect location was not a valid URL");
+    }
+    if (parsed.protocol !== "https:") throw new Error("github job log lookup: the redirect location was not https");
+    try {
+      res = await fetch(location, { redirect: "manual" });
+    } catch (e) {
+      throw new Error(`github job log lookup: the download failed (${e.message})`);
+    }
+    if (res.status >= 300 && res.status < 400) {
+      throw new Error("github job log lookup: the download was redirected again; refusing to follow further redirects");
+    }
+  }
+  if (!res.ok) {
+    let detail = "";
+    try {
+      detail = String(await res.text()).slice(0, 300);
+    } catch { /* 詳細が読めなくても失敗自体は報告する */ }
+    throw new Error(`github job log lookup failed: ${res.status} ${detail}`);
+  }
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+async function toolGetWorkflowJobLog(env, args, props) {
+  const { repo, job_id } = args || {};
+  requireAllowedRepo(env, repo);
+  requirePositiveId(job_id, "job_id");
+  // ログ取得の前にジョブ自体を照会し、対象の同一性 (ID の一致) を確認する。
+  const job = await githubRequest(env, "GET", `/repos/${repo}/actions/jobs/${job_id}`, undefined, "job lookup");
+  if (!job || typeof job !== "object" || job.id !== job_id || typeof job.run_id !== "number") {
+    throw new Error("github job lookup: the response did not confirm the requested job");
+  }
+  const bytes = await fetchJobLogBytes(env, repo, job_id);
+  const base = {
+    repo,
+    job_id,
+    run_id: job.run_id,
+    job_name: typeof job.name === "string" ? job.name : null,
+    job_status: typeof job.status === "string" ? job.status : null,
+    job_conclusion: typeof job.conclusion === "string" ? job.conclusion : null,
+    total_bytes: bytes.length,
+  };
+  if (bytes.includes(0)) {
+    // NUL バイトを含む内容はバイナリとみなし、内容は返さない。
+    return { ...base, binary: true, log: null, log_omitted_reason: "the job log appears to be binary" };
+  }
+  let slice = bytes;
+  let truncated = false;
+  if (bytes.length > MAX_JOB_LOG_BYTES) {
+    // 上限を超える場合は末尾側を返す。切り出しは行の境界に合わせ、
+    // 途中から始まる行は落とす (文字の途中での切断も避けられる)。
+    truncated = true;
+    slice = bytes.slice(bytes.length - MAX_JOB_LOG_BYTES);
+    const nl = slice.indexOf(0x0a);
+    if (nl >= 0 && nl < slice.length - 1) slice = slice.slice(nl + 1);
+  }
+  let log = null;
+  for (let drop = 0; drop <= 3 && log === null; drop++) {
+    try {
+      log = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(drop === 0 ? slice : slice.slice(drop));
+      if (drop > 0) slice = slice.slice(drop);
+    } catch {
+      // 行境界で落とせなかった場合の、切断位置の文字の残りを取り除く試行。
+      // それでもデコードできない場合は、置換文字でごまかさず理由を付けて省く。
+      if (!truncated) break;
+    }
+  }
+  if (log === null) {
+    return { ...base, log: null, log_omitted_reason: "the job log is not valid UTF-8, so the log is not returned (decoding it would silently alter the content)" };
+  }
+  return { ...base, log, log_truncated: truncated, returned_bytes: slice.length };
+}
+
 // ---- 対応範囲の照会 (読み取り専用) ----
 // 経路選択の前に、対象リポジトリと操作へこの Worker が対応しているかを
 // 確認するためのツール。GitHub API は呼ばず、監査ログも書かない
@@ -1704,7 +1924,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_get_pull_request_checks",
-  description: "Summarize the checks for a GitHub pull request's head commit, as this agent's GitHub App bot: the check runs (name, status, conclusion) and the combined commit status with its individual statuses (context, state). Read-only (GET only, no audit log). repo must be in the Worker's allowlist. This is a summary only: workflow run logs are not available through this tool (reading them would require the Actions permission on the GitHub App, which is not granted). Reading the summary itself uses the Checks and Commit statuses endpoints; whether the App token can read them without additional Checks / Commit statuses permissions has not been established (these endpoints can be read without authentication on public repositories), so it will be confirmed by measuring the deployed Worker after deployment and this description updated to match the result; if the App's permissions are insufficient, calls fail with a permission error. At most 100 check runs are returned: if the head commit has more, the result reports check_runs_total_count and sets check_runs_truncated: true instead of silently omitting the rest. The same applies to the combined status's individual statuses: at most 100 are returned, with statuses_total_count and statuses_truncated: true reporting any omission. The combined state aggregates legacy commit statuses only; it does not cover check runs.",
+  description: "Summarize the checks for a GitHub pull request's head commit, as this agent's GitHub App bot: the check runs (name, status, conclusion) and the combined commit status with its individual statuses (context, state). Read-only (GET only, no audit log). repo must be in the Worker's allowlist. This is a summary only and never returns log text; use github_list_workflow_runs, github_get_workflow_run and github_get_workflow_job_log for workflow runs, jobs and job logs. Reading the summary itself uses the Checks and Commit statuses endpoints; whether the App token can read them without additional Checks / Commit statuses permissions has not been established (these endpoints can be read without authentication on public repositories), so it will be confirmed by measuring the deployed Worker after deployment and this description updated to match the result; if the App's permissions are insufficient, calls fail with a permission error. At most 100 check runs are returned: if the head commit has more, the result reports check_runs_total_count and sets check_runs_truncated: true instead of silently omitting the rest. The same applies to the combined status's individual statuses: at most 100 are returned, with statuses_total_count and statuses_truncated: true reporting any omission. The combined state aggregates legacy commit statuses only; it does not cover check runs.",
   inputSchema: {
     type: "object",
     properties: {
@@ -1737,6 +1957,41 @@ const TOOLS = [{
     required: ["repo", "branch"],
   },
 }, {
+  name: "github_list_workflow_runs",
+  description: "List recent GitHub Actions workflow runs in a repository, as this agent's GitHub App bot: each run's id, workflow name, status, conclusion, head branch and SHA, event, and timestamps, newest first. Read-only (GET only, no audit log). repo must be in the Worker's allowlist. Reading runs uses the Actions permission on the GitHub App (read-only is enough); if the App's permissions are insufficient, calls fail with a permission error. Optional filters: branch (exact branch name) and status (a run status or conclusion such as completed, in_progress, success or failure). limit (1..100, default 30) caps how many of the most recent runs are returned; the result reports total_count and sets truncated: true when older runs were omitted.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      branch: { type: "string", description: "only runs for this branch (optional)" },
+      status: { type: "string", description: "only runs with this status or conclusion, e.g. completed, in_progress, success, failure (optional)" },
+      limit: { type: "integer", description: "maximum number of recent runs to return (1..100, default 30)" },
+    },
+    required: ["repo"],
+  },
+}, {
+  name: "github_get_workflow_run",
+  description: "Read one GitHub Actions workflow run and its jobs, as this agent's GitHub App bot: the run's status, conclusion, head branch and SHA, event, and timestamps, plus each job's id, name, status, conclusion, timestamps, and its steps (number, name, status, conclusion). Read-only (GET only, no audit log). repo must be in the Worker's allowlist. Reading runs uses the Actions permission on the GitHub App (read-only is enough); if the App's permissions are insufficient, calls fail with a permission error. At most 100 jobs are returned: if the run has more, the result reports jobs_total_count and sets jobs_truncated: true instead of silently omitting the rest. Use github_get_workflow_job_log with a job id from this result to read a job's log.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      run_id: { type: "integer", description: "workflow run id" },
+    },
+    required: ["repo", "run_id"],
+  },
+}, {
+  name: "github_get_workflow_job_log",
+  description: "Read the log text of one GitHub Actions workflow job, as this agent's GitHub App bot. Read-only (GET only, including following the log download redirect; no audit log). repo must be in the Worker's allowlist. Reading logs uses the Actions permission on the GitHub App (read-only is enough); if the App's permissions are insufficient, calls fail with a permission error. The GitHub API answers with a redirect to a signed download URL: the Worker follows it manually and never sends the App credential to the download host. The log is capped at 262144 bytes (256 KiB): a longer log returns its tail (the end of the log, where CI failures usually appear), cut at a line boundary, with total_bytes and log_truncated: true reporting the omission. A log that looks binary (contains a NUL byte) or is not valid UTF-8 is reported with a reason and no content.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      job_id: { type: "integer", description: "workflow job id" },
+    },
+    required: ["repo", "job_id"],
+  },
+}, {
   name: "github_get_capabilities",
   description: "Report what this Worker supports: the agent name, the repositories in the Worker's allowlist, and the names of the tools it exposes. Read-only: takes no arguments, calls no GitHub API, and writes nothing (no audit log). Use it before choosing a route to check that the target repository and operation are supported by this Worker.",
   inputSchema: {
@@ -1754,7 +2009,7 @@ async function handleMcp(env, req, props) {
     return jsonRpcResult(msg.id, {
       protocolVersion: "2025-03-26",
       capabilities: { tools: {} },
-      serverInfo: { name: "github-poster-mcp", version: "0.2.7" },
+      serverInfo: { name: "github-poster-mcp", version: "0.2.8" },
     });
   }
   if (msg.method === "ping") return jsonRpcResult(msg.id, {});
@@ -1784,6 +2039,9 @@ async function handleMcp(env, req, props) {
       else if (name === "github_get_pull_request_checks") out = await toolGetPullRequestChecks(env, args, props);
       else if (name === "github_get_file_contents") out = await toolGetFileContents(env, args, props);
       else if (name === "github_get_branch") out = await toolGetBranch(env, args, props);
+      else if (name === "github_list_workflow_runs") out = await toolListWorkflowRuns(env, args, props);
+      else if (name === "github_get_workflow_run") out = await toolGetWorkflowRun(env, args, props);
+      else if (name === "github_get_workflow_job_log") out = await toolGetWorkflowJobLog(env, args, props);
       else if (name === "github_get_capabilities") out = toolGetCapabilities(env);
       else throw new Error(`unknown tool: ${name}`);
       return jsonRpcResult(msg.id, { content: [{ type: "text", text: JSON.stringify(out) }] });
@@ -1833,7 +2091,7 @@ function consentPageHtml(details, handle) {
 <title>Authorize ${escapeHtml(details.clientName)}</title>
 <h1>Allow ${escapeHtml(details.clientName)} to act on GitHub as the dot agent?</h1>
 ${origin}
-<p>With this authorization, the app can, in allowlisted repositories only and under the dot agent identity: post comments on issues and pull requests, edit comments it posted itself, update issue and pull request titles and bodies, mark pull requests ready for review or convert them back to drafts, close issues, close pull requests without merging them, delete branches (only after confirming the branch's current head), add and remove labels on issues and pull requests, create repository labels (an existing label is never overwritten), change the base branch of pull requests (only when the current base matches the expected base given by the caller), merge one branch into another branch (never into the repository's default branch, and only when the target branch's current head matches the expected head OID given by the caller), and force-update a branch's head to a commit that already exists in the repository (never the repository's default branch, and only when the branch's current head matches the expected head OID given by the caller; this rewrites the branch's history and the previous head may become unreachable). The app can also read, in those repositories only: issues, pull requests, their comments, check results for a pull request's head commit, file contents, and branch heads. Reading is read-only — it changes nothing on GitHub — and adding these read operations does not widen what the app can write.</p>
+<p>With this authorization, the app can, in allowlisted repositories only and under the dot agent identity: post comments on issues and pull requests, edit comments it posted itself, update issue and pull request titles and bodies, mark pull requests ready for review or convert them back to drafts, close issues, close pull requests without merging them, delete branches (only after confirming the branch's current head), add and remove labels on issues and pull requests, create repository labels (an existing label is never overwritten), change the base branch of pull requests (only when the current base matches the expected base given by the caller), merge one branch into another branch (never into the repository's default branch, and only when the target branch's current head matches the expected head OID given by the caller), and force-update a branch's head to a commit that already exists in the repository (never the repository's default branch, and only when the branch's current head matches the expected head OID given by the caller; this rewrites the branch's history and the previous head may become unreachable). The app can also read, in those repositories only: issues, pull requests, their comments, check results for a pull request's head commit, file contents, branch heads, GitHub Actions workflow runs and their jobs, and workflow job logs. Reading is read-only — it changes nothing on GitHub — and adding these read operations does not widen what the app can write.</p>
 <p>Access will be sent to <strong>${escapeHtml(details.redirectHost)}</strong>.</p>
 ${loopback}
 <p>You will be redirected to GitHub to sign in. Only allowlisted GitHub accounts can complete this authorization.</p>

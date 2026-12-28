@@ -1,0 +1,272 @@
+import { generateKeyPairSync } from "node:crypto";
+import assert from "node:assert";
+
+// src/index.js からツール実装を取り出す (export していないため該当範囲を評価)
+import { readFileSync } from "node:fs";
+const src = readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
+const start = src.indexOf("const TOKEN_CACHE");
+const end = src.indexOf("const DECLARATION_PROPERTIES");
+assert.ok(start >= 0 && end > start, "extraction markers found");
+const code = src.slice(start, end) +
+  "\n;({ toolListWorkflowRuns, toolGetWorkflowRun, toolGetWorkflowJobLog });";
+const { toolListWorkflowRuns, toolGetWorkflowRun, toolGetWorkflowJobLog } = eval(code);
+
+// handleMcp の分岐テスト用に、末尾まで (TOOLS と handleMcp を含む) も取り出す
+const mcpCode = src.slice(start).replace("export default {", "const __defaultExport = {") +
+  "\n;({ handleMcp });";
+const { handleMcp } = eval(mcpCode);
+
+// ---- テスト用 env と fetch スタブ ----
+const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const env = {
+  ALLOWED_REPOS: "the9ball/.dotfiles,the9ball/github-poster-mcp",
+  GITHUB_APP_ID: "6405395",
+  GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
+  GITHUB_INSTALLATION_ID: "12345",
+  AGENT_NAME: "muse",
+};
+
+const SHA_HEAD = "d".repeat(40);
+const SHA_OTHER = "b".repeat(40);
+
+const RUN_555 = {
+  id: 555, workflow_id: 42, name: "CI", status: "completed", conclusion: "failure",
+  head_branch: "feature", head_sha: SHA_HEAD, event: "pull_request",
+  run_number: 12, run_attempt: 1,
+  created_at: "2026-01-03T00:00:00Z", updated_at: "2026-01-03T00:10:00Z",
+  html_url: "https://github.com/the9ball/.dotfiles/actions/runs/555",
+  repository: { full_name: "the9ball/.dotfiles" },
+};
+const RUN_556 = { ...RUN_555, id: 556, repository: { full_name: "the9ball/other" } };
+const RUN_558 = { ...RUN_555, id: 558 };
+const RUN_559 = { ...RUN_555, id: 559 };
+const JOB_777 = {
+  id: 777, run_id: 555, name: "ci", status: "completed", conclusion: "failure",
+  started_at: "2026-01-03T00:01:00Z", completed_at: "2026-01-03T00:09:00Z",
+  steps: [
+    { number: 1, name: "Set up job", status: "completed", conclusion: "success" },
+    { number: 2, name: "Run tests", status: "completed", conclusion: "failure" },
+  ],
+};
+
+const LOG_SMALL = "line one\nline two\nerror: boom\n";
+const LOG_BIG = ("a".repeat(99) + "\n").repeat(3000) + "FINAL ERROR LINE";
+const LOG_URL = "https://downloads.example.invalid/log.txt";
+
+const calls = [];
+const allCalls = [];
+function makeRes({ status = 200, jsonObj, textBody, location }) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (n) => (String(n).toLowerCase() === "location" ? (location || null) : null) },
+    json: async () => jsonObj,
+    text: async () => (textBody !== undefined ? textBody : JSON.stringify(jsonObj)),
+    arrayBuffer: async () => {
+      const buf = Buffer.from(textBody !== undefined ? textBody : "", "utf8");
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    },
+  };
+}
+globalThis.fetch = async (url, opts = {}) => {
+  const method = opts.method || "GET";
+  calls.push({ url, opts, method });
+  allCalls.push({ url, opts, method });
+  if (url.includes("/access_tokens")) {
+    return makeRes({ status: 201, jsonObj: { token: "test-token", expires_at: new Date(Date.now() + 3600e3).toISOString() } });
+  }
+  if (url === LOG_URL) return makeRes({ status: 200, textBody: LOG_SMALL });
+  if (url === "https://downloads.example.invalid/big.txt") return makeRes({ status: 200, textBody: LOG_BIG });
+  if (url === "https://downloads.example.invalid/bin.txt") {
+    return {
+      ok: true, status: 200,
+      headers: { get: () => null },
+      json: async () => { throw new Error("not json"); },
+      text: async () => "",
+      arrayBuffer: async () => new Uint8Array([0x41, 0x00, 0x42]).buffer,
+    };
+  }
+  const R = "https://api.github.com/repos/the9ball/.dotfiles";
+  if (url.startsWith(`${R}/actions/runs?`)) {
+    const q = new URL(url).searchParams;
+    if (q.get("branch") === "nototal") return makeRes({ status: 200, jsonObj: { workflow_runs: [] } });
+    if (q.get("branch") === "badentry") {
+      return makeRes({ status: 200, jsonObj: { total_count: 1, workflow_runs: [{ id: 1, status: "completed" }] } });
+    }
+    if (q.get("branch") === "feature") {
+      return makeRes({ status: 200, jsonObj: { total_count: 1, workflow_runs: [RUN_555] } });
+    }
+    if (q.get("status") === "failure") {
+      return makeRes({ status: 200, jsonObj: { total_count: 1, workflow_runs: [RUN_555] } });
+    }
+    if (q.get("per_page") === "2") {
+      return makeRes({ status: 200, jsonObj: { total_count: 5, workflow_runs: [RUN_555, { ...RUN_555, id: 554, head_sha: SHA_OTHER }] } });
+    }
+    return makeRes({ status: 200, jsonObj: { total_count: 2, workflow_runs: [RUN_555, { ...RUN_555, id: 554, head_sha: SHA_OTHER }] } });
+  }
+  if (url === `${R}/actions/runs/555`) return makeRes({ status: 200, jsonObj: RUN_555 });
+  if (url === `${R}/actions/runs/556`) return makeRes({ status: 200, jsonObj: RUN_556 });
+  if (url === `${R}/actions/runs/558`) return makeRes({ status: 200, jsonObj: RUN_558 });
+  if (url === `${R}/actions/runs/559`) return makeRes({ status: 200, jsonObj: RUN_559 });
+  if (url === `${R}/actions/runs/555/jobs?per_page=100`) {
+    return makeRes({ status: 200, jsonObj: { total_count: 1, jobs: [JOB_777] } });
+  }
+  if (url === `${R}/actions/runs/558/jobs?per_page=100`) {
+    return makeRes({ status: 200, jsonObj: { total_count: 150, jobs: [{ ...JOB_777, id: 888, run_id: 558 }] } });
+  }
+  if (url === `${R}/actions/runs/559/jobs?per_page=100`) {
+    return makeRes({ status: 200, jsonObj: { total_count: 1, jobs: [{ ...JOB_777, id: 889, run_id: 999 }] } });
+  }
+  if (url === `${R}/actions/jobs/777`) return makeRes({ status: 200, jsonObj: JOB_777 });
+  if (url === `${R}/actions/jobs/778`) return makeRes({ status: 200, jsonObj: { ...JOB_777, id: 778 } });
+  if (url === `${R}/actions/jobs/779`) return makeRes({ status: 200, jsonObj: { ...JOB_777, id: 779 } });
+  if (url === `${R}/actions/jobs/780`) return makeRes({ status: 200, jsonObj: { ...JOB_777, id: 780 } });
+  if (url === `${R}/actions/jobs/781`) return makeRes({ status: 200, jsonObj: { ...JOB_777, id: 781 } });
+  if (url === `${R}/actions/jobs/782`) return makeRes({ status: 200, jsonObj: { ...JOB_777, id: 782 } });
+  if (url === `${R}/actions/jobs/783`) return makeRes({ status: 200, jsonObj: { ...JOB_777, id: 999 } });
+  if (url === `${R}/actions/jobs/777/logs`) return makeRes({ status: 302, location: LOG_URL });
+  if (url === `${R}/actions/jobs/778/logs`) return makeRes({ status: 302, location: "https://downloads.example.invalid/bin.txt" });
+  if (url === `${R}/actions/jobs/779/logs`) return makeRes({ status: 302, location: "https://downloads.example.invalid/big.txt" });
+  if (url === `${R}/actions/jobs/780/logs`) return makeRes({ status: 200, textBody: LOG_SMALL });
+  if (url === `${R}/actions/jobs/781/logs`) return makeRes({ status: 302, location: "http://downloads.example.invalid/insecure.txt" });
+  if (url === `${R}/actions/jobs/782/logs`) return makeRes({ status: 403, jsonObj: { message: "Forbidden" } });
+  if (url.startsWith(`${R}/actions/`)) return makeRes({ status: 404, jsonObj: { message: "Not Found" } });
+  throw new Error(`unexpected fetch: ${method} ${url}`);
+};
+
+const auditPuts = [];
+const envAudit = { ...env, AUDIT: { put: async () => { auditPuts.push(1); } } };
+function resetCalls() { calls.length = 0; }
+
+// ---- list_workflow_runs: 正常系 ----
+resetCalls();
+const list = await toolListWorkflowRuns(envAudit, { repo: "the9ball/.dotfiles" });
+assert.equal(list.count, 2);
+assert.equal(list.total_count, 2);
+assert.equal(list.truncated, false);
+assert.equal(list.limit, 30);
+assert.equal(list.workflow_runs[0].id, 555);
+assert.equal(list.workflow_runs[0].name, "CI");
+assert.equal(list.workflow_runs[0].conclusion, "failure");
+assert.equal(list.workflow_runs[0].head_sha, SHA_HEAD);
+assert.ok(calls.some((c) => c.url.includes("/actions/runs?") && c.url.includes("per_page=30")), "limit is passed as per_page");
+console.log("list workflow runs PASS");
+
+// ---- list_workflow_runs: 絞り込みと切り詰めの明示 ----
+const byBranch = await toolListWorkflowRuns(env, { repo: "the9ball/.dotfiles", branch: "feature" });
+assert.equal(byBranch.count, 1);
+assert.ok(calls[calls.length - 1].url.includes("branch=feature"), "branch filter is passed");
+const byStatus = await toolListWorkflowRuns(env, { repo: "the9ball/.dotfiles", status: "failure" });
+assert.equal(byStatus.count, 1);
+const limited = await toolListWorkflowRuns(env, { repo: "the9ball/.dotfiles", limit: 2 });
+assert.equal(limited.count, 2);
+assert.equal(limited.total_count, 5);
+assert.equal(limited.truncated, true);
+console.log("list workflow runs filters / truncation PASS");
+
+// ---- list_workflow_runs: 検証と不正な応答 ----
+await assert.rejects(() => toolListWorkflowRuns(env, { repo: "the9ball/.dotfiles", limit: 0 }), /limit must be/);
+await assert.rejects(() => toolListWorkflowRuns(env, { repo: "the9ball/.dotfiles", limit: 101 }), /limit must be/);
+await assert.rejects(() => toolListWorkflowRuns(env, { repo: "the9ball/.dotfiles", status: "Bad Status!" }), /status must be/);
+await assert.rejects(() => toolListWorkflowRuns(env, { repo: "the9ball/.dotfiles", branch: "nototal" }), /did not confirm the total number of workflow runs/);
+await assert.rejects(() => toolListWorkflowRuns(env, { repo: "the9ball/.dotfiles", branch: "badentry" }), /did not confirm the workflow run/);
+console.log("list workflow runs validation PASS");
+
+// ---- get_workflow_run: 正常系 (ジョブとステップの要約) ----
+const runDetail = await toolGetWorkflowRun(envAudit, { repo: "the9ball/.dotfiles", run_id: 555 });
+assert.equal(runDetail.run.id, 555);
+assert.equal(runDetail.run.conclusion, "failure");
+assert.equal(runDetail.jobs.length, 1);
+assert.equal(runDetail.jobs[0].id, 777);
+assert.equal(runDetail.jobs[0].steps.length, 2);
+assert.equal(runDetail.jobs[0].steps[1].conclusion, "failure");
+assert.equal(runDetail.jobs_total_count, 1);
+assert.equal(runDetail.jobs_truncated, false);
+console.log("get workflow run PASS");
+
+// ---- get_workflow_run: ジョブの切り詰め明示と不正な応答 ----
+const manyJobs = await toolGetWorkflowRun(env, { repo: "the9ball/.dotfiles", run_id: 558 });
+assert.equal(manyJobs.jobs_total_count, 150);
+assert.equal(manyJobs.jobs_truncated, true);
+await assert.rejects(() => toolGetWorkflowRun(env, { repo: "the9ball/.dotfiles", run_id: 556 }), /did not confirm the requested repository/);
+await assert.rejects(() => toolGetWorkflowRun(env, { repo: "the9ball/.dotfiles", run_id: 559 }), /invalid job entry/);
+await assert.rejects(() => toolGetWorkflowRun(env, { repo: "the9ball/.dotfiles", run_id: 404 }), /failed: 404/);
+await assert.rejects(() => toolGetWorkflowRun(env, { repo: "the9ball/.dotfiles", run_id: 0 }), /run_id must be/);
+console.log("get workflow run truncation / malformed PASS");
+
+// ---- get_workflow_job_log: リダイレクト追随で取得する ----
+resetCalls();
+const jobLog = await toolGetWorkflowJobLog(envAudit, { repo: "the9ball/.dotfiles", job_id: 777 });
+assert.equal(jobLog.log, LOG_SMALL);
+assert.equal(jobLog.log_truncated, false);
+assert.equal(jobLog.total_bytes, Buffer.byteLength(LOG_SMALL));
+assert.equal(jobLog.run_id, 555);
+const apiCall = calls.find((c) => c.url.endsWith("/actions/jobs/777/logs"));
+assert.equal(apiCall.opts.redirect, "manual");
+assert.ok(apiCall.opts.headers.Authorization.startsWith("Bearer "), "API request carries the credential");
+const downloadCall = calls.find((c) => c.url === LOG_URL);
+assert.ok(downloadCall, "signed URL was fetched");
+assert.ok(!downloadCall.opts.headers || !downloadCall.opts.headers.Authorization, "credential is not sent to the download host");
+console.log("get workflow job log redirect PASS");
+
+// ---- get_workflow_job_log: リダイレクトなしの 200 でも取得できる ----
+const directLog = await toolGetWorkflowJobLog(env, { repo: "the9ball/.dotfiles", job_id: 780 });
+assert.equal(directLog.log, LOG_SMALL);
+console.log("get workflow job log direct PASS");
+
+// ---- get_workflow_job_log: 上限超過は末尾側を行境界で返す ----
+const bigLog = await toolGetWorkflowJobLog(env, { repo: "the9ball/.dotfiles", job_id: 779 });
+assert.equal(bigLog.log_truncated, true);
+assert.equal(bigLog.total_bytes, Buffer.byteLength(LOG_BIG));
+assert.ok(bigLog.returned_bytes <= 256 * 1024);
+assert.ok(bigLog.log.endsWith("FINAL ERROR LINE"));
+assert.equal(bigLog.log.split("\n")[0], "a".repeat(99), "tail starts at a line boundary");
+console.log("get workflow job log tail truncation PASS");
+
+// ---- get_workflow_job_log: バイナリは内容を返さない ----
+const binLog = await toolGetWorkflowJobLog(env, { repo: "the9ball/.dotfiles", job_id: 778 });
+assert.equal(binLog.log, null);
+assert.equal(binLog.binary, true);
+assert.match(binLog.log_omitted_reason, /binary/);
+console.log("get workflow job log binary PASS");
+
+// ---- get_workflow_job_log: 陰性ケース ----
+await assert.rejects(() => toolGetWorkflowJobLog(env, { repo: "the9ball/.dotfiles", job_id: 781 }), /was not https/);
+await assert.rejects(() => toolGetWorkflowJobLog(env, { repo: "the9ball/.dotfiles", job_id: 782 }), /failed: 403/);
+await assert.rejects(() => toolGetWorkflowJobLog(env, { repo: "the9ball/.dotfiles", job_id: 783 }), /did not confirm the requested job/);
+await assert.rejects(() => toolGetWorkflowJobLog(env, { repo: "the9ball/.dotfiles", job_id: 404 }), /failed: 404/);
+await assert.rejects(() => toolGetWorkflowJobLog(env, { repo: "the9ball/.dotfiles", job_id: -1 }), /job_id must be/);
+console.log("get workflow job log negative PASS");
+
+// ---- allowlist: 全ツールで対象外リポジトリを拒否する ----
+await assert.rejects(() => toolListWorkflowRuns(env, { repo: "the9ball/sandbox" }), /allowlist/);
+await assert.rejects(() => toolGetWorkflowRun(env, { repo: "the9ball/sandbox", run_id: 555 }), /allowlist/);
+await assert.rejects(() => toolGetWorkflowJobLog(env, { repo: "the9ball/sandbox", job_id: 777 }), /allowlist/);
+console.log("actions tools allowlist PASS");
+
+// ---- 読み取り専用であること: 認証以外の呼び出しはすべて GET で、監査ログも書かない ----
+assert.ok(allCalls.length > 0);
+for (const c of allCalls) {
+  if (c.url.includes("/access_tokens")) continue;
+  assert.equal(c.method, "GET", `actions tools must only GET: ${c.url}`);
+}
+assert.equal(auditPuts.length, 0);
+console.log("actions tools are read-only (GET only, no audit) PASS");
+
+// ---- handleMcp の分岐: 新ツールが実際に届く ----
+const mcpReq = (msg) => ({ json: async () => msg });
+const routed = await handleMcp(env, mcpReq({
+  jsonrpc: "2.0", id: 1, method: "tools/call",
+  params: { name: "github_list_workflow_runs", arguments: { repo: "the9ball/.dotfiles", limit: 2 } },
+}));
+assert.equal(routed.result.isError, undefined);
+assert.equal(JSON.parse(routed.result.content[0].text).total_count, 5);
+const routedLog = await handleMcp(env, mcpReq({
+  jsonrpc: "2.0", id: 2, method: "tools/call",
+  params: { name: "github_get_workflow_job_log", arguments: { repo: "the9ball/.dotfiles", job_id: 777 } },
+}));
+assert.equal(routedLog.result.isError, undefined);
+assert.equal(JSON.parse(routedLog.result.content[0].text).log, LOG_SMALL);
+console.log("handleMcp route PASS");
+
+console.log("actions-tools test PASS (all)");
