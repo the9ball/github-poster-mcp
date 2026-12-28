@@ -1972,8 +1972,74 @@ async function fetchJobLogBytes(env, repo, jobId) {
     } catch { /* 詳細が読めなくても失敗自体は報告する */ }
     throw new Error(`github job log lookup failed: ${res.status} ${detail}`);
   }
-  return new Uint8Array(await res.arrayBuffer());
+  return readJobLogTail(res);
 }
+// ログ本体をストリーミングで読み、メモリに保持するのは末尾ウィンドウ
+// (上限 MAX_JOB_LOG_BYTES バイト) だけにする。本体を全量メモリへ読むと、
+// 大きなログで isolate のメモリ制限を超えて切り詰め結果すら返せなくなる
+// ため避ける。あわせて全量について、NUL バイトの有無と UTF-8 の妥当性
+// (TextDecoder の fatal をストリーミングモードで全チャンクに通す) を
+// 確認し、末尾より前にある NUL や不正バイトも検出できるようにする
+// (検証用デコーダの出力文字列は破棄する)。
+// ストリームを持たない応答では arrayBuffer へフォールバックするが、
+// 読み取ったバッファも分割して同じチャンク処理へ流し、意味論を同一に保つ。
+async function readJobLogTail(res) {
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  let tail = new Uint8Array(0);
+  let totalBytes = 0;
+  let hasNul = false;
+  let utf8Valid = true;
+  const processChunk = (chunk) => {
+    if (!chunk || chunk.length === 0) return;
+    totalBytes += chunk.length;
+    if (!hasNul && chunk.includes(0)) hasNul = true;
+    if (utf8Valid) {
+      try {
+        decoder.decode(chunk, { stream: true });
+      } catch {
+        utf8Valid = false;
+      }
+    }
+    if (chunk.length >= MAX_JOB_LOG_BYTES) {
+      tail = chunk.slice(chunk.length - MAX_JOB_LOG_BYTES);
+    } else if (tail.length + chunk.length > MAX_JOB_LOG_BYTES) {
+      const merged = new Uint8Array(MAX_JOB_LOG_BYTES);
+      const keepFromTail = MAX_JOB_LOG_BYTES - chunk.length;
+      merged.set(tail.subarray(tail.length - keepFromTail), 0);
+      merged.set(chunk, keepFromTail);
+      tail = merged;
+    } else {
+      const merged = new Uint8Array(tail.length + chunk.length);
+      merged.set(tail, 0);
+      merged.set(chunk, tail.length);
+      tail = merged;
+    }
+  };
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      processChunk(value);
+    }
+  } else {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    const FALLBACK_CHUNK_BYTES = 64 * 1024;
+    for (let off = 0; off < buf.length; off += FALLBACK_CHUNK_BYTES) {
+      processChunk(buf.subarray(off, off + FALLBACK_CHUNK_BYTES));
+    }
+  }
+  if (utf8Valid) {
+    // 末尾でマルチバイト文字が途切れている場合も不正として検出する。
+    try {
+      decoder.decode();
+    } catch {
+      utf8Valid = false;
+    }
+  }
+  return { tail, totalBytes, hasNul, utf8Valid };
+}
+
 
 async function toolGetWorkflowJobLog(env, args) {
   const { repo, job_id } = args || {};
@@ -1984,7 +2050,7 @@ async function toolGetWorkflowJobLog(env, args) {
   if (!job || typeof job !== "object" || job.id !== job_id || typeof job.run_id !== "number") {
     throw new Error("github job lookup: the response did not confirm the requested job");
   }
-  const bytes = await fetchJobLogBytes(env, repo, job_id);
+  const result = await fetchJobLogBytes(env, repo, job_id);
   const base = {
     repo,
     job_id,
@@ -1992,34 +2058,43 @@ async function toolGetWorkflowJobLog(env, args) {
     job_name: typeof job.name === "string" ? job.name : null,
     job_status: typeof job.status === "string" ? job.status : null,
     job_conclusion: typeof job.conclusion === "string" ? job.conclusion : null,
-    total_bytes: bytes.length,
+    total_bytes: result.totalBytes,
   };
-  if (bytes.includes(0)) {
+  if (result.hasNul) {
     // NUL バイトを含む内容はバイナリとみなし、内容は返さない。
+    // NUL の有無はログ全量に対して確認済み (末尾より前も含む)。
     return { ...base, binary: true, log: null, log_omitted_reason: "the job log appears to be binary" };
   }
-  let slice = bytes;
+  if (!result.utf8Valid) {
+    // 全量の UTF-8 検証で不正が見つかった場合は、置換文字でごまかさず
+    // 理由を付けて内容を返さない (末尾より前の不正バイトも含む)。
+    return { ...base, log: null, log_omitted_reason: "the job log is not valid UTF-8, so the log is not returned (decoding it would silently alter the content)" };
+  }
+  let slice = result.tail;
   let truncated = false;
-  if (bytes.length > MAX_JOB_LOG_BYTES) {
+  if (result.totalBytes > MAX_JOB_LOG_BYTES) {
     // 上限を超える場合は末尾側を返す。切り出しは行の境界に合わせ、
     // 途中から始まる行は落とす (文字の途中での切断も避けられる)。
+    // 全量が妥当な UTF-8 であることを確認済みのため、行境界 (LF の直後)
+    // は文字境界でもある。行境界に揃えられない場合は、先頭の継続バイト
+    // (最大 3 バイト) だけを落として文字境界に合わせる。バイトを削って
+    // デコードを再試行するようなことはしない (行境界の直後にある不正
+    // バイトまで消えて、正常なテキストとして返り得るため)。
     truncated = true;
-    slice = bytes.slice(bytes.length - MAX_JOB_LOG_BYTES);
     const nl = slice.indexOf(0x0a);
-    if (nl >= 0 && nl < slice.length - 1) slice = slice.slice(nl + 1);
-  }
-  let log = null;
-  for (let drop = 0; drop <= 3 && log === null; drop++) {
-    try {
-      log = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(drop === 0 ? slice : slice.slice(drop));
+    if (nl >= 0 && nl < slice.length - 1) {
+      slice = slice.slice(nl + 1);
+    } else {
+      let drop = 0;
+      while (drop < slice.length && drop < 3 && (slice[drop] & 0xc0) === 0x80) drop++;
       if (drop > 0) slice = slice.slice(drop);
-    } catch {
-      // 行境界で落とせなかった場合の、切断位置の文字の残りを取り除く試行。
-      // それでもデコードできない場合は、置換文字でごまかさず理由を付けて省く。
-      if (!truncated) break;
     }
   }
-  if (log === null) {
+  let log;
+  try {
+    log = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(slice);
+  } catch {
+    // 全量検証済みのため通常は到達しないが、防御的に理由を付けて省く。
     return { ...base, log: null, log_omitted_reason: "the job log is not valid UTF-8, so the log is not returned (decoding it would silently alter the content)" };
   }
   return { ...base, log, log_truncated: truncated, returned_bytes: slice.length };
@@ -2401,7 +2476,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_get_workflow_job_log",
-  description: "Read the log text of one GitHub Actions workflow job, as this agent's GitHub App bot. Read-only (GET only, including following the log download redirect; no audit log). repo must be in the Worker's allowlist. Reading logs uses the Actions permission on the GitHub App (read-only is enough); if the App's permissions are insufficient, calls fail with a permission error. The GitHub API answers with a redirect to a signed download URL: the Worker follows it manually and never sends the App credential to the download host. The log is capped at 262144 bytes (256 KiB): a longer log returns its tail (the end of the log, where CI failures usually appear), cut at a line boundary, with total_bytes and log_truncated: true reporting the omission. A log that looks binary (contains a NUL byte) or is not valid UTF-8 is reported with a reason and no content. Log text can contain sensitive content: GitHub masks registered secrets, but credentials or internal details that a workflow printed can still remain in the log, so do not paste returned log text verbatim into public places.",
+  description: "Read the log text of one GitHub Actions workflow job, as this agent's GitHub App bot. Read-only (GET only, including following the log download redirect; no audit log). repo must be in the Worker's allowlist. Reading logs uses the Actions permission on the GitHub App (read-only is enough); if the App's permissions are insufficient, calls fail with a permission error. The GitHub API answers with a redirect to a signed download URL: the Worker follows it manually and never sends the App credential to the download host. The log is capped at 262144 bytes (256 KiB): a longer log returns its tail (the end of the log, where CI failures usually appear), cut at a line boundary, with total_bytes and log_truncated: true reporting the omission. The log body is read as a stream and only the returned tail window is kept in memory, so a large log does not exhaust the Worker's memory. A log that looks binary (contains a NUL byte) or is not valid UTF-8 is reported with a reason and no content; both checks cover the whole log, including bytes before the returned tail. Log text can contain sensitive content: GitHub masks registered secrets, but credentials or internal details that a workflow printed can still remain in the log, so do not paste returned log text verbatim into public places.",
   inputSchema: {
     type: "object",
     properties: {
