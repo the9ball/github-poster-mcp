@@ -87,6 +87,18 @@ globalThis.fetch = async (url, opts = {}) => {
       arrayBuffer: async () => new Uint8Array([0x41, 0x00, 0x42]).buffer,
     };
   }
+  if (url === "https://downloads.example.invalid/again.txt") {
+    return makeRes({ status: 302, location: "https://downloads.example.invalid/final.txt" });
+  }
+  if (url === "https://downloads.example.invalid/utf8.txt") {
+    return {
+      ok: true, status: 200,
+      headers: { get: () => null },
+      json: async () => { throw new Error("not json"); },
+      text: async () => "",
+      arrayBuffer: async () => new Uint8Array([0x41, 0xff, 0x42]).buffer,
+    };
+  }
   const R = "https://api.github.com/repos/the9ball/.dotfiles";
   if (url.startsWith(`${R}/actions/runs?`)) {
     const q = new URL(url).searchParams;
@@ -125,12 +137,16 @@ globalThis.fetch = async (url, opts = {}) => {
   if (url === `${R}/actions/jobs/781`) return makeRes({ status: 200, jsonObj: { ...JOB_777, id: 781 } });
   if (url === `${R}/actions/jobs/782`) return makeRes({ status: 200, jsonObj: { ...JOB_777, id: 782 } });
   if (url === `${R}/actions/jobs/783`) return makeRes({ status: 200, jsonObj: { ...JOB_777, id: 999 } });
+  if (url === `${R}/actions/jobs/784`) return makeRes({ status: 200, jsonObj: { ...JOB_777, id: 784 } });
+  if (url === `${R}/actions/jobs/785`) return makeRes({ status: 200, jsonObj: { ...JOB_777, id: 785 } });
   if (url === `${R}/actions/jobs/777/logs`) return makeRes({ status: 302, location: LOG_URL });
   if (url === `${R}/actions/jobs/778/logs`) return makeRes({ status: 302, location: "https://downloads.example.invalid/bin.txt" });
   if (url === `${R}/actions/jobs/779/logs`) return makeRes({ status: 302, location: "https://downloads.example.invalid/big.txt" });
   if (url === `${R}/actions/jobs/780/logs`) return makeRes({ status: 200, textBody: LOG_SMALL });
   if (url === `${R}/actions/jobs/781/logs`) return makeRes({ status: 302, location: "http://downloads.example.invalid/insecure.txt" });
   if (url === `${R}/actions/jobs/782/logs`) return makeRes({ status: 403, jsonObj: { message: "Forbidden" } });
+  if (url === `${R}/actions/jobs/784/logs`) return makeRes({ status: 302, location: "https://downloads.example.invalid/again.txt" });
+  if (url === `${R}/actions/jobs/785/logs`) return makeRes({ status: 302, location: "https://downloads.example.invalid/utf8.txt" });
   if (url.startsWith(`${R}/actions/`)) return makeRes({ status: 404, jsonObj: { message: "Not Found" } });
   throw new Error(`unexpected fetch: ${method} ${url}`);
 };
@@ -230,6 +246,17 @@ assert.equal(binLog.log, null);
 assert.equal(binLog.binary, true);
 assert.match(binLog.log_omitted_reason, /binary/);
 console.log("get workflow job log binary PASS");
+
+// ---- get_workflow_job_log: ダウンロード先の再リダイレクトは追わない ----
+await assert.rejects(() => toolGetWorkflowJobLog(env, { repo: "the9ball/.dotfiles", job_id: 784 }), /redirected again/);
+console.log("get workflow job log re-redirect PASS");
+
+// ---- get_workflow_job_log: 非 UTF-8 は理由を付けて内容を返さない ----
+const utf8Log = await toolGetWorkflowJobLog(env, { repo: "the9ball/.dotfiles", job_id: 785 });
+assert.equal(utf8Log.log, null);
+assert.equal(utf8Log.binary, undefined);
+assert.match(utf8Log.log_omitted_reason, /not valid UTF-8/);
+console.log("get workflow job log non-utf8 PASS");
 
 // ---- get_workflow_job_log: 陰性ケース ----
 await assert.rejects(() => toolGetWorkflowJobLog(env, { repo: "the9ball/.dotfiles", job_id: 781 }), /was not https/);
