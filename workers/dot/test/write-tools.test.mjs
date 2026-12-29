@@ -18,7 +18,6 @@ const props = { login: "the9ball" };
 // ---- テスト用 env と fetch スタブ (対象の状態を保持する) ----
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const env = {
-  ALLOWED_REPOS: "the9ball/.dotfiles,the9ball/github-poster-mcp",
   GITHUB_APP_ID: "6405974",
   GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
   GITHUB_INSTALLATION_ID: "67890",
@@ -70,6 +69,11 @@ function jsonResponse(status, obj) {
   return { ok: status >= 200 && status < 300, status, json: async () => obj, text: async () => JSON.stringify(obj) };
 }
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   const method = opts.method || "GET";
   calls.push({ url, opts, method });
   if (url.includes("/access_tokens")) {
@@ -169,7 +173,7 @@ const prUpdated = await toolUpdatePullRequestBody(env, {
 assert.equal(prUpdated.number, 7);
 await assert.rejects(
   () => toolUpdateIssueBody(env, { repo: "the9ball/sandbox", number: 1, body: "x", expected_body_sha256: sha256("") }, props),
-  /allowlist/
+  /installation/
 );
 console.log("update title and kind check PASS");
 
@@ -516,11 +520,11 @@ console.log("footer marker prefix and last block PASS");
 calls.length = 0;
 await assert.rejects(
   () => toolCloseIssue(env, { repo: "the9ball/sandbox", number: 55 }, props),
-  /allowlist/
+  /installation/
 );
 await assert.rejects(
   () => toolSetPullRequestDraft(env, { repo: "the9ball/sandbox", number: 7, draft: false }, props),
-  /allowlist/
+  /installation/
 );
 assert.equal(patchCalls().length, 0);
 assert.equal(graphqlCalls().length, 0);
@@ -531,7 +535,7 @@ const readyForIdCheck = await toolSetPullRequestDraft(env, { repo: "the9ball/.do
 assert.equal(readyForIdCheck.changed, true);
 assert.equal(graphqlCalls().length, 1);
 assert.equal(JSON.parse(graphqlCalls()[0].opts.body).variables.id, store.pr7.node_id);
-console.log("close and draft allowlist and mutation id PASS");
+console.log("close and draft installation and mutation id PASS");
 
 // ---- 応答確認の追加ケース: タイトル・番号・state_reason (P3-4) ----
 // 要求と違うタイトルが返ったら結果不明

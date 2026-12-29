@@ -19,7 +19,6 @@ const { handleMcp } = eval(mcpCode);
 // ---- テスト用 env と fetch スタブ ----
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const env = {
-  ALLOWED_REPOS: "the9ball/.dotfiles,the9ball/github-poster-mcp",
   GITHUB_APP_ID: "6405395",
   GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
   GITHUB_INSTALLATION_ID: "12345",
@@ -135,6 +134,11 @@ function makeRes({ status = 200, jsonObj, textBody, location }) {
   };
 }
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   const method = opts.method || "GET";
   calls.push({ url, opts, method });
   allCalls.push({ url, opts, method });
@@ -385,11 +389,11 @@ await assert.rejects(() => toolGetWorkflowJobLog(env, { repo: "the9ball/.dotfile
 await assert.rejects(() => toolGetWorkflowJobLog(env, { repo: "the9ball/.dotfiles", job_id: -1 }), /job_id must be/);
 console.log("get workflow job log negative PASS");
 
-// ---- allowlist: 全ツールで対象外リポジトリを拒否する ----
-await assert.rejects(() => toolListWorkflowRuns(env, { repo: "the9ball/sandbox" }), /allowlist/);
-await assert.rejects(() => toolGetWorkflowRun(env, { repo: "the9ball/sandbox", run_id: 555 }), /allowlist/);
-await assert.rejects(() => toolGetWorkflowJobLog(env, { repo: "the9ball/sandbox", job_id: 777 }), /allowlist/);
-console.log("actions tools allowlist PASS");
+// ---- installation: 全ツールで対象外リポジトリを拒否する ----
+await assert.rejects(() => toolListWorkflowRuns(env, { repo: "the9ball/sandbox" }), /installation/);
+await assert.rejects(() => toolGetWorkflowRun(env, { repo: "the9ball/sandbox", run_id: 555 }), /installation/);
+await assert.rejects(() => toolGetWorkflowJobLog(env, { repo: "the9ball/sandbox", job_id: 777 }), /installation/);
+console.log("actions tools installation PASS");
 
 // ---- 読み取り専用であること: 認証以外の呼び出しはすべて GET で、監査ログも書かない ----
 assert.ok(allCalls.length > 0);

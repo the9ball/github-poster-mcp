@@ -19,7 +19,6 @@ const { handleMcp } = eval(mcpCode);
 // ---- テスト用 env と fetch スタブ (対象の状態を保持する) ----
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const env = {
-  ALLOWED_REPOS: "the9ball/.dotfiles,the9ball/github-poster-mcp",
   GITHUB_APP_ID: "6405395",
   GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
   GITHUB_INSTALLATION_ID: "12345",
@@ -57,6 +56,11 @@ function prSnapshot() {
   };
 }
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   const method = opts.method || "GET";
   calls.push({ url, opts, method });
   if (url.includes("/access_tokens")) {
@@ -268,10 +272,10 @@ await assert.rejects(
 prGetOverride = null;
 console.log("change base malformed target PASS");
 
-// ---- base 変更: 入力検証と allowlist ----
+// ---- base 変更: 入力検証と installation ----
 await assert.rejects(
   () => toolChangePullRequestBase(env, { repo: "the9ball/sandbox", number: 7, base: "stack-base", expected_base: "main" }),
-  /allowlist/
+  /installation/
 );
 await assert.rejects(
   () => toolChangePullRequestBase(env, { repo: "the9ball/.dotfiles", number: 7, base: "refs/heads/main", expected_base: "main" }),

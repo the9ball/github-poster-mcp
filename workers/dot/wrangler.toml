@@ -16,7 +16,6 @@ id = "4e97aa82f2364a6d844f2305ab477c62"
 
 [vars]
 AGENT_NAME = "dot"
-ALLOWED_REPOS = "the9ball/.dotfiles,the9ball/github-poster-mcp"
 # GitHub OAuth で認可を許可するログイン (カンマ区切り)
 ALLOWED_GITHUB_LOGINS = "the9ball"
 GITHUB_APP_ID = "6405974"

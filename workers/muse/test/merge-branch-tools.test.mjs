@@ -19,7 +19,6 @@ const { handleMcp } = eval(mcpCode);
 // ---- テスト用 env と fetch スタブ (対象の状態を保持する) ----
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const env = {
-  ALLOWED_REPOS: "the9ball/.dotfiles,the9ball/github-poster-mcp",
   GITHUB_APP_ID: "6405395",
   GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
   GITHUB_INSTALLATION_ID: "12345",
@@ -63,6 +62,11 @@ function comparisonPayload() {
   };
 }
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   const method = opts.method || "GET";
   calls.push({ url, opts, method });
   if (url.includes("/access_tokens")) {
@@ -327,10 +331,10 @@ assert.equal(mergeCalls().length, 0);
 assert.equal(auditPuts.length, 0);
 console.log("merge branch lookup failure PASS");
 
-// ---- ブランチマージ: 入力検証と allowlist ----
+// ---- ブランチマージ: 入力検証と installation ----
 await assert.rejects(
   () => toolMergeBranch(env, { repo: "the9ball/sandbox", base: "stack-1", head: "upstream", expected_base_oid: SHA_BASE }),
-  /allowlist/
+  /installation/
 );
 await assert.rejects(
   () => toolMergeBranch(env, { repo: "the9ball/.dotfiles", base: "stack-1", head: "upstream" }),
