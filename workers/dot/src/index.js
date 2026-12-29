@@ -1,6 +1,6 @@
 // github-poster-mcp (dot): 投稿専用 MCP Worker
 // ChatGPT (Dot) のカスタム MCP コネクタから OAuth 2.1 で接続し、MCP tools/call
-// 経由で GitHub へのコメント投稿・本文更新・Ready / Draft 切り替え・
+// 経由で GitHub へのコメント投稿・Issue 作成・本文更新・Ready / Draft 切り替え・
 // Issue クローズ・コメント編集・PR クローズ・ブランチ削除・ラベル付与 /
 // 取り外し・ラベル作成・PR の base 変更・ブランチマージ・ブランチ先端の
 // force 更新と、Issue / PR・コメント・チェック結果・ファイル内容・
@@ -170,6 +170,61 @@ async function requireAllowedRepo(env, requested) {
   return repo;
 }
 
+function requireShortText(value, name, max) {
+  if (typeof value !== "string" || value.length === 0 || value.trim().length === 0 || value.length > max || /[\r\n]/.test(value)) {
+    throw new Error(`${name} must be a single-line string of 1..${max} chars`);
+  }
+}
+
+function requireTitle(title) {
+  if (typeof title !== "string" || title.trim().length === 0 || title.length > 256 || /[\r\n]/.test(title)) {
+    throw new Error("title must be a single-line string of 1..256 chars");
+  }
+}
+
+function requireBodyText(body) {
+  if (typeof body !== "string" || body.length === 0 || body.length > 60000) throw new Error("body must be 1..60000 chars");
+}
+
+// 作成系ツールの必須申告: task_id と、関わったすべての AI の申告
+// (実装した AI と、委任先を含む関与した AI の一覧)。欠けた場合は作成を拒否する。
+function requireDeclaration(args) {
+  const { task_id, implemented_by, involved_ais } = args || {};
+  requireShortText(task_id, "task_id", 128);
+  requireShortText(implemented_by, "implemented_by", 200);
+  if (!Array.isArray(involved_ais) || involved_ais.length === 0 || involved_ais.length > 20) {
+    throw new Error("involved_ais must be an array of 1..20 entries");
+  }
+  for (const ai of involved_ais) requireShortText(ai, "involved_ais entry", 200);
+  // 申告の欠落防止: 実装者は関与した AI の一覧に含まれていなければならない。
+  // 含まれるかの照合は前後の空白を除いた完全一致とし、道具側で申告を書き換え (補完) はしない。
+  if (!involved_ais.some((ai) => ai.trim() === implemented_by.trim())) {
+    throw new Error("implemented_by must be included in involved_ais");
+  }
+  return { task_id, implemented_by, involved_ais };
+}
+
+// 作成系ツールが本文末尾へ自動付与する固定書式フッター。
+// task_id と申告を機械可読な key: value 行で残す (テストで書式を固定)。
+function buildFooter(decl) {
+  return [
+    "",
+    "---",
+    "",
+    FOOTER_MARKER,
+    `task_id: ${decl.task_id}`,
+    `Implemented by: ${decl.implemented_by}`,
+    `Involved AIs: ${decl.involved_ais.join(", ")}`,
+  ].join("\n");
+}
+
+function withFooter(body, decl) {
+  // Without a blank line, "---" turns the last body line into a heading.
+  const full = body.replace(/\s+$/, "") + "\n" + buildFooter(decl);
+  if (full.length > 60000) throw new Error("body with footer must be <= 60000 chars");
+  return full;
+}
+
 function requireNumber(number) {
   if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
 }
@@ -180,7 +235,7 @@ async function writeAudit(env, audit, props, kvId) {
   if (env.AUDIT) { try { await env.AUDIT.put(`audit:${entry.ts}:${kvId}`, JSON.stringify(entry)); } catch (_) { /* PoC: 失敗しても投稿は成立扱い */ } }
 }
 
-// REST 呼び出し (GET / PATCH)。PATCH の送信後に結果が分からない失敗は
+// REST 呼び出し (GET / POST / PATCH / DELETE)。書き込み送信後に結果が分からない失敗は
 // 「適用済みの可能性があるため再試行前に確認する」旨を含めて返す。
 async function githubRequest(env, method, path, payload, what) {
   const token = await getInstallationToken(env);
@@ -205,6 +260,27 @@ async function githubRequest(env, method, path, payload, what) {
     throw new Error(`github ${what} failed: ${res.status} ${JSON.stringify(data).slice(0, 300)}${hint}`);
   }
   return data;
+}
+
+// Issue 作成は muse Worker と同じ必須申告・フッター形式を使う。
+async function toolCreateIssue(env, args, props) {
+  const { repo: requestedRepo, title, body } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
+  requireTitle(title);
+  requireBodyText(body);
+  const decl = requireDeclaration(args);
+  const fullBody = withFooter(body, decl);
+  const data = await githubRequest(env, "POST", `/repos/${repo}/issues`, { title, body: fullBody }, "issue creation");
+  // 作成済みか分からない応答で成功扱いにすると二重起票の原因になる。
+  if (!data || !Number.isSafeInteger(data.id) || data.id <= 0 ||
+      !Number.isSafeInteger(data.number) || data.number <= 0 || data.pull_request ||
+      data.html_url !== `https://github.com/${repo}/issues/${data.number}` ||
+      typeof data.user?.login !== "string" || !data.user.login) {
+    throw new Error("github issue creation: the request was sent but the outcome is unknown (the response did not confirm the created issue); it may already have been created, so check before retrying");
+  }
+  const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "dot", tool: "github_create_issue", repo, number: data.number, issue_id: data.id, url: data.html_url, task_id: decl.task_id, implemented_by: decl.implemented_by, involved_ais: decl.involved_ais };
+  await writeAudit(env, audit, props, data.id);
+  return { id: data.id, number: data.number, url: data.html_url, user: data.user.login };
 }
 
 // ---- App bot のログイン名 (コメント編集の投稿者確認に使う) ----
@@ -1800,6 +1876,12 @@ async function toolGetCapabilities(env) {
   };
 }
 
+const DECLARATION_PROPERTIES = {
+  task_id: { type: "string", description: "task identifier recorded in the footer and the audit log" },
+  implemented_by: { type: "string", description: "the AI that implemented the work" },
+  involved_ais: { type: "array", items: { type: "string" }, description: "all AIs involved, including delegates" },
+};
+
 const TOOLS = [{
   name: "github_post_comment",
   description: "Post a comment to a GitHub issue or pull request as this agent's GitHub App bot. repo must be in the GitHub App installation.",
@@ -1812,6 +1894,19 @@ const TOOLS = [{
       task_id: { type: "string", description: "optional task identifier recorded in the audit log" },
     },
     required: ["repo", "number", "body"],
+  },
+}, {
+  name: "github_create_issue",
+  description: "Create a GitHub issue as this agent's GitHub App bot. repo must be in the GitHub App installation. task_id and a declaration of all involved AIs are required; the tool appends them to the body as a fixed-format footer.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      title: { type: "string", description: "issue title" },
+      body: { type: "string", description: "issue body (markdown); a footer with task_id and the AI declaration is appended automatically" },
+      ...DECLARATION_PROPERTIES,
+    },
+    required: ["repo", "title", "body", "task_id", "implemented_by", "involved_ais"],
   },
 }, {
   name: "github_update_issue_body",
@@ -2113,7 +2208,7 @@ async function handleMcp(env, req, props) {
     return jsonRpcResult(msg.id, {
       protocolVersion: "2025-03-26",
       capabilities: { tools: {} },
-      serverInfo: { name: "github-poster-mcp", version: "0.2.9" },
+      serverInfo: { name: "github-poster-mcp", version: "0.2.10" },
     });
   }
   if (msg.method === "ping") return jsonRpcResult(msg.id, {});
@@ -2124,6 +2219,7 @@ async function handleMcp(env, req, props) {
     try {
       let out;
       if (name === "github_post_comment") out = await toolPostComment(env, args, props);
+      else if (name === "github_create_issue") out = await toolCreateIssue(env, args, props);
       else if (name === "github_update_issue_body") out = await toolUpdateIssueBody(env, args, props);
       else if (name === "github_update_pull_request_body") out = await toolUpdatePullRequestBody(env, args, props);
       else if (name === "github_set_pull_request_draft") out = await toolSetPullRequestDraft(env, args, props);
@@ -2195,7 +2291,7 @@ function consentPageHtml(details, handle) {
 <title>Authorize ${escapeHtml(details.clientName)}</title>
 <h1>Allow ${escapeHtml(details.clientName)} to act on GitHub as the dot agent?</h1>
 ${origin}
-<p>With this authorization, the app can, only in repositories selected for this GitHub App installation and under the dot agent identity: post comments on issues and pull requests, edit comments it posted itself, update issue and pull request titles and bodies, mark pull requests ready for review or convert them back to drafts, close issues, close pull requests without merging them, delete branches (only after confirming the branch's current head), add and remove labels on issues and pull requests, create repository labels (an existing label is never overwritten), change the base branch of pull requests (only when the current base matches the expected base given by the caller), merge one branch into another branch (never into the repository's default branch, and only when the target branch's current head matches the expected head OID given by the caller), and force-update a branch's head to a commit that already exists in the repository (never the repository's default branch, and only when the branch's current head matches the expected head OID given by the caller; this rewrites the branch's history and the previous head may become unreachable). The app can also read, in those repositories only: issues, pull requests, their comments, check results for a pull request's head commit, file contents, branch heads, GitHub Actions workflow runs and their jobs, and workflow job logs. Reading is read-only — it changes nothing on GitHub — and adding these read operations does not widen what the app can write.</p>
+<p>With this authorization, the app can, only in repositories selected for this GitHub App installation and under the dot agent identity: post comments on issues and pull requests, create issues (not pull requests), edit comments it posted itself, update issue and pull request titles and bodies, mark pull requests ready for review or convert them back to drafts, close issues, close pull requests without merging them, delete branches (only after confirming the branch's current head), add and remove labels on issues and pull requests, create repository labels (an existing label is never overwritten), change the base branch of pull requests (only when the current base matches the expected base given by the caller), merge one branch into another branch (never into the repository's default branch, and only when the target branch's current head matches the expected head OID given by the caller), and force-update a branch's head to a commit that already exists in the repository (never the repository's default branch, and only when the branch's current head matches the expected head OID given by the caller; this rewrites the branch's history and the previous head may become unreachable). The app can also read, in those repositories only: issues, pull requests, their comments, check results for a pull request's head commit, file contents, branch heads, GitHub Actions workflow runs and their jobs, and workflow job logs. Reading is read-only — it changes nothing on GitHub — and adding these read operations does not widen what the app can write.</p>
 <p>Access will be sent to <strong>${escapeHtml(details.redirectHost)}</strong>.</p>
 ${loopback}
 <p>You will be redirected to GitHub to sign in. Only allowlisted GitHub accounts can complete this authorization.</p>
