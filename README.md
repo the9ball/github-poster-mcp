@@ -24,10 +24,10 @@
   ファイル内容の取得、ブランチ先端の照会、Actions の実行一覧・詳細・
   ジョブログの取得、対応範囲の照会
   github_get_capabilities) のみで、PR のマージ・auto-merge は含まない。dot 用
-  Worker のツールはコメント投稿、Issue 作成、本文更新 (Issue / PR)、Ready / Draft 切り替え、
+  Worker のツールはコメント投稿、Issue / PR 作成、bot 名義コミット、ブランチ作成、本文更新 (Issue / PR)、Ready / Draft 切り替え、
   Issue クローズ、コメント編集、PR クローズ、ブランチ削除、ラベル付与・取り外し、
   ラベル作成、PR の base 変更、ブランチマージ、ブランチ先端の force 更新と
-  読み取り専用ツール (Muse と同じ読み取り系) で、PR 作成・bot 名義コミット・ブランチ作成は含まない (ラベル作成は
+  読み取り専用ツールであり、Muse と同じ全 28 ツールを公開する (ラベル作成は
   運用ラベルの作成であり、リポジトリ設定の変更ではないため、書き込み系ツールと
   同様に両 Worker へ実装する)。照会が返すのは インストール対象と公開ツールの一覧
   であり、操作の認可や GitHub App のインストール権限を付与・保証するものではない。
@@ -38,12 +38,15 @@
   申告が必須だが、フッターではなく申告から Co-Authored-By トレーラーを生成
   する (後述)。ブランチ作成は task_id のみ必須で、申告とフッターはない。
   PR 作成は常に Draft (draft: true 固定) で、Ready な PR は作成しない。
-- Dot の Issue 作成 (github_create_issue) は Muse と同じ申告・固定書式
-  フッターを用い、既存の GitHub App インストールトークンで Issue を作成する。
-  OAuth スコープ・App 権限・インストール対象に変更はない。作成した Issue の
+- Dot の Issue / PR 作成は Muse と同じ申告・固定書式
+  フッターを用い、既存の GitHub App インストールトークンで作成する。
+  PR は常に Draft で、head / base は対象リポジトリ内のブランチに限る。
+  OAuth スコープ・App 権限・インストール対象に変更はない。作成した Issue / PR の
   ID・番号・URL・投稿者を返し、監査ログには本文を残さず OAuth ログインと
   申告を含むメタデータを記録する。通信失敗・5xx・作成結果を確認できない応答では
-  二重起票を避けるため、再試行前に Issue 一覧を確認する。
+  二重起票を避けるため、再試行前に Issue / PR 一覧を確認する。
+  コメント投稿も他の書き込みと同じ結果不明・5xx 時の確認案内と
+  監査ログの tool / OAuth ログイン記録を適用する。
 - bot 名義コミット (github_create_commit): GraphQL の createCommitOnBranch で作る。
   作者は App の bot で、署名は GitHub が付け Verified 表示になる。デフォルトブランチ
   へのコミットは拒否し (完全修飾名 refs/heads/... の別表記も受け付けない)、
@@ -273,6 +276,13 @@ POSTER_MCP_URL=<Worker の /mcp URL> POSTER_AGENT_TOKEN=<トークン> \
 トークンは環境変数でのみ受け取る (プライベートリポジトリの先端取得には
 GITHUB_TOKEN も使える)。
 
+このクライアントの送信経路は Muse 用の固定 Bearer トークンであり、Dot の
+OAuth 2.1 接続にそのまま使うものではない。今回 Dot 側に別の認証クライアントは
+追加しない。Dot からのコミット作成でも、送信前に固定したコミットの git tree と
+親の tree を比較し、通常ファイルのみ・モード変更なし・対象の head OID 一致を
+確認する必要がある。Worker 側は宣言されたファイルモードのみ検証できるため、
+これらを確実に検証できない場合は認可済みの通常 push 経路を使う。
+
 ## ユーザー操作が必要な手順 (順番どおり)
 
 ### A. GitHub App の作成 (GitHub の画面操作)
@@ -310,20 +320,28 @@ GITHUB_TOKEN も使える)。
 - テスト用 Issue へ github_post_comment で投稿し、投稿者が App の bot 名義に
   なっていることと、監査ログが残ることを確認する。
 
-### D. Dot の Issue 作成 (配備後に別途確認)
+### D. Dot の作成系 4 ツール (配備後に別途確認)
 
 - 所有者が認可した配備後、新しい Dot MCP セッションで OAuth を確認し、
-  initialize / tools/list / github_get_capabilities から version 0.2.10 以降、
-  github_create_issue の公開、対象リポジトリのインストール範囲、必須 6 引数を確認する。
-  PR 作成・コミット・ブランチ作成は公開されていないことも確認する。
+  initialize / tools/list / github_get_capabilities から version 0.2.11 以降、
+  github_create_issue / github_create_pull_request / github_create_commit /
+  github_create_branch を含む 28 ツールの公開と引数、対象リポジトリの
+  インストール範囲を確認する。PR マージやレビュー提出は公開されていない。
 - 書き込み試験には別途所有者の承認を得て、承認済みの公開テスト用リポジトリに
   一意な task_id とテスト用タイトル・本文、implemented_by / involved_ais を渡し、
   テスト Issue を 1 件だけ作成する。返された番号・URL と github_get_issue の
   読み戻しを照合し、dot App の bot 名義・本文末尾の固定書式フッター・
   監査ログ (OAuth ログイン・申告を含み本文は含まない) を確認する。
-- インストール対象外のリポジトリや申告不足は拒否されることを確認する。
-  結果不明時は再試行せずテスト Issue の有無を確認する。
-  後処理 (Issue クローズ等) は別途認可を得る。今回の実装検証はモックのみ。
+- 同じ承認済み公開テスト用リポジトリで、既定ブランチから新規テスト用
+  ブランチを作成し github_get_branch で先端を確認する。固定済みの合成ファイル
+  1 件を expected_head_oid と申告 (Name <email> 形式) 付きでコミットし、
+  新しい先端・ファイル取得結果・bot author / Verified / Co-Authored-By を確認する。
+  そのブランチから Draft PR を 1 件だけ作り、github_get_pull_request で
+  Draft 状態・head/base・申告フッター・bot 名義を確認する。各成功時の監査も照合する。
+- インストール対象外・申告不足・既存ブランチ作成・既定ブランチ作成/コミット・
+  stale expected_head_oid・サイズ/モード制約違反を拒否することを確認する。
+  結果不明時は再試行せず対象 Issue / PR / ブランチ・コミットの状態を確認する。
+  後処理 (Issue / PR クローズ、テストブランチ削除等) は別途認可を得る。今回の実装検証はモックのみ。
 
 ## 未決・PoC の範囲外
 
@@ -342,6 +360,5 @@ GITHUB_TOKEN も使える)。
   ツールには影響しない。
 - 複数 App / 複数エージェント対応 (トークン→App の対応表化)。
 - レビュー提出 (Reviews API) ツール等の追加。
-- Dot 用 Worker への PR 作成ツールの展開 (Issue 作成は実装済み)。
 - 中継用 Worker (Issue #475) とは分離したままにし、共通部品は将来このリポジトリ
   (本番化時は the9ball/.dotfiles の tools/ へ移設) で共有する。
