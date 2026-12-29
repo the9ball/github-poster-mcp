@@ -44,7 +44,7 @@ assert.equal(caps.agent, "muse");
 assert.deepEqual(caps.tools, TOOLS.map(t => t.name));
 assert.ok(caps.tools.includes("github_get_capabilities"));
 const initialized = await handleMcp(env, { json: async () => ({ jsonrpc: "2.0", id: 1, method: "initialize" }) });
-assert.equal(initialized.result.serverInfo.version, "0.2.10");
+assert.equal(initialized.result.serverInfo.version, "0.2.11");
 
 // ---- handleMcp 経由の tools/call (ディスパッチの分岐を通し、監査ログを書かない) ----
 let auditPuts = 0;

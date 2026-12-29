@@ -243,7 +243,25 @@ function withFooter(body, decl) {
 // 監査ログはメタデータのみ (本文は残さない)。KV binding があれば永続化、なければ console。
 async function writeAudit(env, audit, kvId) {
   console.log(JSON.stringify({ audit }));
-  if (env.AUDIT) { try { await env.AUDIT.put(`audit:${audit.ts}:${kvId}`, JSON.stringify(audit)); } catch (_) { /* PoC: 失敗しても投稿は成立扱い */ } }
+  if (!env.AUDIT) return;
+  const key = `audit:${audit.ts}:${kvId}`;
+  const value = JSON.stringify(audit);
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await env.AUDIT.put(key, value);
+      return;
+    } catch (e) {
+      if (attempt < 3) {
+        await new Promise((resolve) => setTimeout(resolve, attempt * 200));
+        continue;
+      }
+      // GitHub への書き込みは完了しているので、エラーにすると二重投稿を招く。
+      // 記録をログに残し、呼び出し元へは結果とあわせて知らせる。
+      console.error(JSON.stringify({ audit_persist_failed: String(e && e.message || e), key, audit }));
+      if (env.auditFailures) env.auditFailures.push(key);
+      return;
+    }
+  }
 }
 
 async function postToGitHub(env, path, payload, what) {
@@ -2542,7 +2560,7 @@ async function handleMcp(env, req) {
     return jsonRpcResult(msg.id, {
       protocolVersion: "2025-03-26",
       capabilities: { tools: {} },
-      serverInfo: { name: "github-poster-mcp", version: "0.2.10" },
+      serverInfo: { name: "github-poster-mcp", version: "0.2.11" },
     });
   }
   if (msg.method === "ping") return jsonRpcResult(msg.id, {});
@@ -2550,6 +2568,7 @@ async function handleMcp(env, req) {
   if (msg.method === "tools/list") return jsonRpcResult(msg.id, { tools: TOOLS });
   if (msg.method === "tools/call") {
     const { name, arguments: args } = msg.params || {};
+    env = { ...env, auditFailures: [] };
     try {
       let out;
       if (name === "github_post_comment") out = await toolPostComment(env, args);
@@ -2581,7 +2600,11 @@ async function handleMcp(env, req) {
       else if (name === "github_get_workflow_job_log") out = await toolGetWorkflowJobLog(env, args);
       else if (name === "github_get_capabilities") out = await toolGetCapabilities(env);
       else throw new Error(`unknown tool: ${name}`);
-      return jsonRpcResult(msg.id, { content: [{ type: "text", text: JSON.stringify(out) }] });
+      const content = [{ type: "text", text: JSON.stringify(out) }];
+      if (env.auditFailures.length) {
+        content.push({ type: "text", text: `The operation succeeded; do not retry it. Its audit record could not be saved to KV (${env.auditFailures.join(", ")}). Tell the owner to copy it from Workers Logs within 7 days.` });
+      }
+      return jsonRpcResult(msg.id, { content });
     } catch (e) {
       return jsonRpcResult(msg.id, { content: [{ type: "text", text: String(e && e.message || e) }], isError: true });
     }
