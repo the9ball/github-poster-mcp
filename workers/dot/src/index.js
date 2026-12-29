@@ -111,11 +111,11 @@ async function getInstallationToken(env) {
 async function installationRepos(env) {
   const token = await getInstallationToken(env);
   const headers = { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp" };
-  const names = new Set();
+  const names = new Map();
   let total;
   for (let page = 1; ; page++) {
     const res = await fetch(`https://api.github.com/installation/repositories?per_page=100&page=${page}`,
-      { method: "GET", headers, redirect: "error" });
+      { method: "GET", headers, redirect: "manual" });
     if (!res.ok) throw new Error(`list installation repositories failed: ${res.status}`);
     const { total_count, repositories } = await res.json();
     if (page === 1) total = total_count;
@@ -125,18 +125,18 @@ async function installationRepos(env) {
     }
     for (const repo of repositories) {
       const name = repo?.full_name;
-      if (typeof name !== "string" || !/^[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+$/.test(name) || names.has(name)) {
+      if (typeof name !== "string" || !/^[a-zA-Z0-9_-]+\/[a-zA-Z0-9_.-]+$/.test(name) || names.has(name.toLowerCase())) {
         throw new Error("invalid installation repository");
       }
-      names.add(name);
+      names.set(name.toLowerCase(), name);
     }
-    if (names.size === total) return [...names];
+    if (names.size === total) return names;
   }
 }
 
 async function toolPostComment(env, args, props) {
-  const { repo, number, body, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, number, body, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
   if (typeof body !== "string" || body.length === 0 || body.length > 60000) throw new Error("body must be 1..60000 chars");
   const token = await getInstallationToken(env);
@@ -160,10 +160,14 @@ async function toolPostComment(env, args, props) {
 // 作成時の全 AI 申告フッターがある場合は同一フッターの保持を必須にする。
 const FOOTER_MARKER = "<!-- github-poster-mcp:footer -->";
 
-async function requireAllowedRepo(env, repo) {
-  if (typeof repo !== "string" || !(await installationRepos(env)).includes(repo)) {
+async function requireAllowedRepo(env, requested) {
+  // Only fold ASCII input and use GitHub's spelling in requests and audit logs.
+  if (typeof requested !== "string" || /[^a-zA-Z0-9_./-]/.test(requested)) {
     throw new Error("repo not in installation");
   }
+  const repo = (await installationRepos(env)).get(requested.toLowerCase());
+  if (!repo) throw new Error("repo not in installation");
+  return repo;
 }
 
 function requireNumber(number) {
@@ -372,8 +376,8 @@ function extractDeclarationFooter(body) {
 }
 
 async function toolUpdateBody(env, args, props, kind) {
-  const { repo, number, title, body, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, number, title, body, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireNumber(number);
   const hasTitle = title !== undefined;
   const hasBody = body !== undefined;
@@ -445,8 +449,8 @@ const CONVERT_TO_DRAFT_MUTATION =
   "mutation($id: ID!) { convertPullRequestToDraft(input: { pullRequestId: $id }) { pullRequest { number isDraft url } } }";
 
 async function toolSetPullRequestDraft(env, args, props) {
-  const { repo, number, draft, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, number, draft, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireNumber(number);
   if (typeof draft !== "boolean") throw new Error("draft must be a boolean (true: convert to draft, false: mark ready for review)");
   const pr = await githubRequest(env, "GET", `/repos/${repo}/pulls/${number}`, undefined, "pull request lookup");
@@ -475,8 +479,8 @@ async function toolSetPullRequestDraft(env, args, props) {
 }
 
 async function toolCloseIssue(env, args, props) {
-  const { repo, number, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, number, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireNumber(number);
   const stateReason = args.state_reason === undefined ? "completed" : args.state_reason;
   if (stateReason !== "completed" && stateReason !== "not_planned") {
@@ -508,8 +512,8 @@ async function toolCloseIssue(env, args, props) {
 // レビュー本文は対象外)、現在の本文の SHA-256 照合を必須とし、PATCH
 // 応答の事後確認も行う。
 async function toolUpdateComment(env, args, props) {
-  const { repo, comment_id, body, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, comment_id, body, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   if (!Number.isInteger(comment_id) || comment_id <= 0) throw new Error("comment_id must be a positive integer");
   if (typeof body !== "string" || body.length === 0 || body.length > 60000) throw new Error("body must be 1..60000 chars");
   requireSha256(args.expected_body_sha256, "expected_body_sha256");
@@ -539,8 +543,8 @@ async function toolUpdateComment(env, args, props) {
 // PR クローズはマージせずに閉じるだけであり、マージは行わない。
 // 既に閉じている PR では何もせず changed: false を返す (冪等)。
 async function toolClosePullRequest(env, args, props) {
-  const { repo, number, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, number, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireNumber(number);
   const current = await githubRequest(env, "GET", `/repos/${repo}/pulls/${number}`, undefined, "pull request lookup");
   if (current && current.state === "closed") {
@@ -580,8 +584,8 @@ const DELETE_BRANCH_MUTATION =
 const ZERO_OID = "0".repeat(40);
 
 async function toolDeleteBranch(env, args, props) {
-  const { repo, branch, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, branch, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   if (typeof branch !== "string" || branch.length === 0 || branch.length > 255 || /\s/.test(branch) || branch.startsWith("refs/") ||
       branch.split("/").some((seg) => seg === "" || seg === "." || seg === "..")) {
     throw new Error("branch must be an unqualified branch name without whitespace (1..255 chars)");
@@ -703,8 +707,8 @@ function labelDescriptionOf(label) {
 }
 
 async function toolAddLabels(env, args, props) {
-  const { repo, number, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, number, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireNumber(number);
   const labels = args && args.labels;
   if (!Array.isArray(labels) || labels.length === 0 || labels.length > 100) {
@@ -757,8 +761,8 @@ async function toolAddLabels(env, args, props) {
 }
 
 async function toolRemoveLabel(env, args, props) {
-  const { repo, number, label, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, number, label, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireNumber(number);
   requireLabelName(label, "label");
   const current = await githubRequest(env, "GET", `/repos/${repo}/issues/${number}`, undefined, "issue / pull request lookup");
@@ -817,8 +821,8 @@ async function getLabelOrNull(env, repo, name) {
 }
 
 async function toolCreateLabel(env, args, props) {
-  const { repo, name, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, name, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireLabelName(name, "name");
   const color = requireLabelColor(args && args.color);
   let description = "";
@@ -880,8 +884,8 @@ function requireBranchName(value, name) {
 }
 
 async function toolChangePullRequestBase(env, args, props) {
-  const { repo, number, base, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, number, base, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireNumber(number);
   requireBranchName(base, "base");
   requireBranchName(args && args.expected_base, "expected_base");
@@ -979,8 +983,8 @@ async function getBranchComparison(env, repo, baseOid, headOid) {
 }
 
 async function toolMergeBranch(env, args, props) {
-  const { repo, base, head, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, base, head, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireBranchName(base, "base");
   requireBranchName(head, "head");
   if (!isCommitOid(args && args.expected_base_oid)) {
@@ -1090,8 +1094,8 @@ async function getCommitOrNull(env, repo, oid) {
 }
 
 async function toolForceUpdateBranch(env, args, props) {
-  const { repo, branch, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, branch, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireBranchName(branch, "branch");
   if (!isCommitOid(args && args.expected_oid)) {
     throw new Error("expected_oid must be a 40-char hex commit OID");
@@ -1191,8 +1195,8 @@ function readAuthorLogin(data) {
 }
 
 async function toolGetIssue(env, args, props) {
-  const { repo, number } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, number } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireNumber(number);
   const data = await githubRequest(env, "GET", `/repos/${repo}/issues/${number}`, undefined, "issue lookup");
   if (!data || typeof data !== "object" || data.number !== number || typeof data.id !== "number") {
@@ -1222,8 +1226,8 @@ async function toolGetIssue(env, args, props) {
 }
 
 async function toolGetPullRequest(env, args, props) {
-  const { repo, number } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, number } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireNumber(number);
   const data = await githubRequest(env, "GET", `/repos/${repo}/pulls/${number}`, undefined, "pull request lookup");
   if (!data || typeof data !== "object" || data.number !== number || typeof data.id !== "number") {
@@ -1262,8 +1266,8 @@ async function toolGetPullRequest(env, args, props) {
 }
 
 async function toolListIssueComments(env, args, props) {
-  const { repo, number } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, number } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireNumber(number);
   const limit = args && args.limit !== undefined ? args.limit : 30;
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
@@ -1310,8 +1314,8 @@ async function toolListIssueComments(env, args, props) {
 }
 
 async function toolGetPullRequestChecks(env, args, props) {
-  const { repo, number } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, number } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireNumber(number);
   const pr = await githubRequest(env, "GET", `/repos/${repo}/pulls/${number}`, undefined, "pull request lookup");
   if (!pr || typeof pr !== "object" || pr.number !== number || !pr.head || !isCommitOid(pr.head.sha)) {
@@ -1391,8 +1395,8 @@ async function gitBlobSha1Hex(bytes) {
 }
 
 async function toolGetFileContents(env, args, props) {
-  const { repo, path } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, path } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireRepoPath(path, "path");
   let ref = null;
   if (args && args.ref !== undefined) {
@@ -1483,8 +1487,8 @@ async function toolGetFileContents(env, args, props) {
 }
 
 async function toolGetBranch(env, args, props) {
-  const { repo, branch } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, branch } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireBranchName(branch, "branch");
   const sha = await getRefShaOrNull(env, repo, branch);
   if (!sha) throw new Error(`branch not found: ${branch}`);
@@ -1529,8 +1533,8 @@ function readWorkflowRunSummary(data, what) {
 }
 
 async function toolListWorkflowRuns(env, args, props) {
-  const { repo } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   const limit = args && args.limit !== undefined ? args.limit : 30;
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
     throw new Error("limit must be an integer of 1..100");
@@ -1594,8 +1598,8 @@ function readWorkflowJob(data, runId, what) {
 }
 
 async function toolGetWorkflowRun(env, args, props) {
-  const { repo, run_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, run_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requirePositiveId(run_id, "run_id");
   const data = await githubRequest(env, "GET", `/repos/${repo}/actions/runs/${run_id}`, undefined, "workflow run lookup");
   if (!data || typeof data !== "object" || data.id !== run_id) {
@@ -1727,8 +1731,8 @@ async function readJobLogTail(res) {
 
 
 async function toolGetWorkflowJobLog(env, args, props) {
-  const { repo, job_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, job_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requirePositiveId(job_id, "job_id");
   // ログ取得の前にジョブ自体を照会し、対象の同一性 (ID の一致) を確認する。
   const job = await githubRequest(env, "GET", `/repos/${repo}/actions/jobs/${job_id}`, undefined, "job lookup");
@@ -1791,7 +1795,7 @@ async function toolGetWorkflowJobLog(env, args, props) {
 async function toolGetCapabilities(env) {
   return {
     agent: env.AGENT_NAME || "dot",
-    allowed_repos: await installationRepos(env),
+    allowed_repos: [...(await installationRepos(env)).values()],
     tools: TOOLS.map((t) => t.name),
   };
 }

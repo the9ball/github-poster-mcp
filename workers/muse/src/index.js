@@ -137,11 +137,11 @@ async function getBotIdentity(env) {
 async function installationRepos(env) {
   const token = await getInstallationToken(env);
   const headers = { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp" };
-  const names = new Set();
+  const names = new Map();
   let total;
   for (let page = 1; ; page++) {
     const res = await fetch(`https://api.github.com/installation/repositories?per_page=100&page=${page}`,
-      { method: "GET", headers, redirect: "error" });
+      { method: "GET", headers, redirect: "manual" });
     if (!res.ok) throw new Error(`list installation repositories failed: ${res.status}`);
     const { total_count, repositories } = await res.json();
     if (page === 1) total = total_count;
@@ -151,19 +151,23 @@ async function installationRepos(env) {
     }
     for (const repo of repositories) {
       const name = repo?.full_name;
-      if (typeof name !== "string" || !/^[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+$/.test(name) || names.has(name)) {
+      if (typeof name !== "string" || !/^[a-zA-Z0-9_-]+\/[a-zA-Z0-9_.-]+$/.test(name) || names.has(name.toLowerCase())) {
         throw new Error("invalid installation repository");
       }
-      names.add(name);
+      names.set(name.toLowerCase(), name);
     }
-    if (names.size === total) return [...names];
+    if (names.size === total) return names;
   }
 }
 
-async function requireAllowedRepo(env, repo) {
-  if (typeof repo !== "string" || !(await installationRepos(env)).includes(repo)) {
+async function requireAllowedRepo(env, requested) {
+  // Only fold ASCII input and use GitHub's spelling in requests and audit logs.
+  if (typeof requested !== "string" || /[^a-zA-Z0-9_./-]/.test(requested)) {
     throw new Error("repo not in installation");
   }
+  const repo = (await installationRepos(env)).get(requested.toLowerCase());
+  if (!repo) throw new Error("repo not in installation");
+  return repo;
 }
 
 function requireShortText(value, name, max) {
@@ -387,8 +391,8 @@ async function getFromGitHub(env, path, what) {
 
 // ---- ツール実装 ----
 async function toolPostComment(env, args) {
-  const { repo, number, body, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, number, body, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
   requireBodyText(body);
   const data = await postToGitHub(env, `/repos/${repo}/issues/${number}/comments`, { body }, "comment");
@@ -398,8 +402,8 @@ async function toolPostComment(env, args) {
 }
 
 async function toolCreateIssue(env, args) {
-  const { repo, title, body } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, title, body } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireTitle(title);
   requireBodyText(body);
   const decl = requireDeclaration(args);
@@ -410,8 +414,8 @@ async function toolCreateIssue(env, args) {
 }
 
 async function toolCreatePullRequest(env, args) {
-  const { repo, title, body, head, base } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, title, body, head, base } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireTitle(title);
   requireBodyText(body);
   requireBranchName(head, "head");
@@ -519,8 +523,8 @@ const CREATE_COMMIT_MUTATION =
   "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid url } ref { name } } }";
 
 async function toolCreateCommit(env, args) {
-  const { repo, branch, message_headline, message_body, expected_head_oid } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, branch, message_headline, message_body, expected_head_oid } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireBranchName(branch, "branch");
   requireShortText(message_headline, "message_headline", 255);
   if (message_body !== undefined && (typeof message_body !== "string" || message_body.length > 60000)) {
@@ -596,8 +600,8 @@ async function getRefShaOrNull(env, repo, branch) {
 }
 
 async function toolCreateBranch(env, args) {
-  const { repo, branch, from_ref } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, branch, from_ref } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireBranchName(branch, "branch");
   requireShortText(args && args.task_id, "task_id", 128);
   let sha;
@@ -703,8 +707,8 @@ function extractDeclarationFooter(body) {
 }
 
 async function toolUpdateBody(env, args, kind) {
-  const { repo, number, title, body, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, number, title, body, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
   const hasTitle = title !== undefined;
   const hasBody = body !== undefined;
@@ -774,8 +778,8 @@ const CONVERT_TO_DRAFT_MUTATION =
   "mutation($id: ID!) { convertPullRequestToDraft(input: { pullRequestId: $id }) { pullRequest { number isDraft url } } }";
 
 async function toolSetPullRequestDraft(env, args) {
-  const { repo, number, draft, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, number, draft, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
   if (typeof draft !== "boolean") throw new Error("draft must be a boolean (true: convert to draft, false: mark ready for review)");
   const pr = await getFromGitHub(env, `/repos/${repo}/pulls/${number}`, "pull request lookup");
@@ -805,8 +809,8 @@ async function toolSetPullRequestDraft(env, args) {
 }
 
 async function toolCloseIssue(env, args) {
-  const { repo, number, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, number, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
   const stateReason = args.state_reason === undefined ? "completed" : args.state_reason;
   if (stateReason !== "completed" && stateReason !== "not_planned") {
@@ -839,8 +843,8 @@ async function toolCloseIssue(env, args) {
 // コメントやレビュー本文は対象外。本文更新と同水準の安全策として、
 // 現在の本文の SHA-256 照合を必須とし、PATCH 応答の事後確認も行う。
 async function toolUpdateComment(env, args) {
-  const { repo, comment_id, body, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, comment_id, body, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   if (!Number.isInteger(comment_id) || comment_id <= 0) throw new Error("comment_id must be a positive integer");
   requireBodyText(body);
   requireSha256(args.expected_body_sha256, "expected_body_sha256");
@@ -870,8 +874,8 @@ async function toolUpdateComment(env, args) {
 // PR クローズはマージせずに閉じるだけであり、マージは行わない。
 // 既に閉じている PR では何もせず changed: false を返す (冪等)。
 async function toolClosePullRequest(env, args) {
-  const { repo, number, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, number, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
   const current = await getFromGitHub(env, `/repos/${repo}/pulls/${number}`, "pull request lookup");
   if (current && current.state === "closed") {
@@ -911,8 +915,8 @@ const DELETE_BRANCH_MUTATION =
 const ZERO_OID = "0".repeat(40);
 
 async function toolDeleteBranch(env, args) {
-  const { repo, branch, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, branch, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireBranchName(branch, "branch");
   if (typeof (args || {}).expected_oid !== "string" || !/^[0-9a-fA-F]{40}$/.test(args.expected_oid)) {
     throw new Error("expected_oid must be a 40-char hex commit OID");
@@ -1040,8 +1044,8 @@ function labelDescriptionOf(label) {
 }
 
 async function toolAddLabels(env, args) {
-  const { repo, number, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, number, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
   const labels = args && args.labels;
   if (!Array.isArray(labels) || labels.length === 0 || labels.length > 100) {
@@ -1105,8 +1109,8 @@ async function toolAddLabels(env, args) {
 }
 
 async function toolRemoveLabel(env, args) {
-  const { repo, number, label, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, number, label, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
   requireLabelName(label, "label");
   const current = await getFromGitHub(env, `/repos/${repo}/issues/${number}`, "issue / pull request lookup");
@@ -1165,8 +1169,8 @@ async function getLabelOrNull(env, repo, name) {
 }
 
 async function toolCreateLabel(env, args) {
-  const { repo, name, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, name, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireLabelName(name, "name");
   const color = requireLabelColor(args && args.color);
   let description = "";
@@ -1220,8 +1224,8 @@ async function toolCreateLabel(env, args) {
 // 比較対象が変わり、mergeable 状態も変わり得るため、戻り値には変更後の
 // base と head を含める。
 async function toolChangePullRequestBase(env, args) {
-  const { repo, number, base, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, number, base, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
   requireBranchName(base, "base");
   requireBranchName(args && args.expected_base, "expected_base");
@@ -1319,8 +1323,8 @@ async function getBranchComparison(env, repo, baseOid, headOid) {
 }
 
 async function toolMergeBranch(env, args) {
-  const { repo, base, head, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, base, head, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireBranchName(base, "base");
   requireBranchName(head, "head");
   if (!isCommitOid(args && args.expected_base_oid)) {
@@ -1430,8 +1434,8 @@ async function getCommitOrNull(env, repo, oid) {
 }
 
 async function toolForceUpdateBranch(env, args) {
-  const { repo, branch, task_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, branch, task_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireBranchName(branch, "branch");
   if (!isCommitOid(args && args.expected_oid)) {
     throw new Error("expected_oid must be a 40-char hex commit OID");
@@ -1535,8 +1539,8 @@ function readAuthorLogin(data) {
 }
 
 async function toolGetIssue(env, args) {
-  const { repo, number } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, number } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
   const data = await getFromGitHub(env, `/repos/${repo}/issues/${number}`, "issue lookup");
   if (!data || typeof data !== "object" || data.number !== number || typeof data.id !== "number") {
@@ -1566,8 +1570,8 @@ async function toolGetIssue(env, args) {
 }
 
 async function toolGetPullRequest(env, args) {
-  const { repo, number } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, number } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
   const data = await getFromGitHub(env, `/repos/${repo}/pulls/${number}`, "pull request lookup");
   if (!data || typeof data !== "object" || data.number !== number || typeof data.id !== "number") {
@@ -1606,8 +1610,8 @@ async function toolGetPullRequest(env, args) {
 }
 
 async function toolListIssueComments(env, args) {
-  const { repo, number } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, number } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
   const limit = args && args.limit !== undefined ? args.limit : 30;
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
@@ -1654,8 +1658,8 @@ async function toolListIssueComments(env, args) {
 }
 
 async function toolGetPullRequestChecks(env, args) {
-  const { repo, number } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, number } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
   const pr = await getFromGitHub(env, `/repos/${repo}/pulls/${number}`, "pull request lookup");
   if (!pr || typeof pr !== "object" || pr.number !== number || !pr.head || !isCommitOid(pr.head.sha)) {
@@ -1735,8 +1739,8 @@ async function gitBlobSha1Hex(bytes) {
 }
 
 async function toolGetFileContents(env, args) {
-  const { repo, path } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, path } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireRepoPath(path, "path");
   let ref = null;
   if (args && args.ref !== undefined) {
@@ -1827,8 +1831,8 @@ async function toolGetFileContents(env, args) {
 }
 
 async function toolGetBranch(env, args) {
-  const { repo, branch } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, branch } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requireBranchName(branch, "branch");
   const sha = await getRefShaOrNull(env, repo, branch);
   if (!sha) throw new Error(`branch not found: ${branch}`);
@@ -1872,8 +1876,8 @@ function readWorkflowRunSummary(data, what) {
 }
 
 async function toolListWorkflowRuns(env, args) {
-  const { repo } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   const limit = args && args.limit !== undefined ? args.limit : 30;
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
     throw new Error("limit must be an integer of 1..100");
@@ -1937,8 +1941,8 @@ function readWorkflowJob(data, runId, what) {
 }
 
 async function toolGetWorkflowRun(env, args) {
-  const { repo, run_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, run_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requirePositiveId(run_id, "run_id");
   const data = await getFromGitHub(env, `/repos/${repo}/actions/runs/${run_id}`, "workflow run lookup");
   if (!data || typeof data !== "object" || data.id !== run_id) {
@@ -2070,8 +2074,8 @@ async function readJobLogTail(res) {
 
 
 async function toolGetWorkflowJobLog(env, args) {
-  const { repo, job_id } = args || {};
-  await requireAllowedRepo(env, repo);
+  const { repo: requestedRepo, job_id } = args || {};
+  const repo = await requireAllowedRepo(env, requestedRepo);
   requirePositiveId(job_id, "job_id");
   // ログ取得の前にジョブ自体を照会し、対象の同一性 (ID の一致) を確認する。
   const job = await getFromGitHub(env, `/repos/${repo}/actions/jobs/${job_id}`, "job lookup");
@@ -2134,7 +2138,7 @@ async function toolGetWorkflowJobLog(env, args) {
 async function toolGetCapabilities(env) {
   return {
     agent: env.AGENT_NAME || "muse",
-    allowed_repos: await installationRepos(env),
+    allowed_repos: [...(await installationRepos(env)).values()],
     tools: TOOLS.map((t) => t.name),
   };
 }

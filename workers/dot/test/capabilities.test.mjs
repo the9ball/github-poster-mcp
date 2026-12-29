@@ -9,8 +9,8 @@ const start = src.indexOf("const TOKEN_CACHE");
 const end = src.indexOf("const McpApiHandler");
 assert.ok(start >= 0 && end > start, "extraction markers found");
 const code = src.slice(start, end) +
-  "\n;({ toolGetCapabilities, TOKEN_CACHE, TOOLS, handleMcp });";
-const { toolGetCapabilities, TOKEN_CACHE, TOOLS, handleMcp } = eval(code);
+  "\n;({ toolGetCapabilities, requireAllowedRepo, TOKEN_CACHE, TOOLS, handleMcp });";
+const { toolGetCapabilities, requireAllowedRepo, TOKEN_CACHE, TOOLS, handleMcp } = eval(code);
 
 const env = {};
 TOKEN_CACHE.token = "mock";
@@ -18,6 +18,7 @@ TOKEN_CACHE.expiresAt = Date.now() + 3600000;
 let names = Array.from({ length: 101 }, (_, i) => `owner/repo-${i}`);
 globalThis.fetch = async (url, opts) => {
   assert.equal(opts.method, "GET");
+  assert.equal(opts.redirect, "manual");
   assert.equal(opts.headers.Authorization, "Bearer mock");
   const page = Number(new URL(url).searchParams.get("page"));
   assert.equal(url, `https://api.github.com/installation/repositories?per_page=100&page=${page}`);
@@ -25,7 +26,12 @@ globalThis.fetch = async (url, opts) => {
     repositories: names.slice((page - 1) * 100, page * 100).map(full_name => ({ full_name })) });
 };
 assert.deepEqual((await toolGetCapabilities(env)).allowed_repos, names);
+names = ["owner_emu/MixedCase"];
+assert.equal(await requireAllowedRepo(env, "OWNER_EMU/mixedcase"), names[0]);
+names.push("owner_emu/mixedcase");
+await assert.rejects(toolGetCapabilities(env), /invalid installation repository/);
 names = [];
+await assert.rejects(requireAllowedRepo(env, "owner_emu/MixedCase"), /not in installation/);
 assert.deepEqual((await toolGetCapabilities(env)).allowed_repos, []);
 names = ["the9ball/fxtwitter-mcp"];
 const caps = await toolGetCapabilities(env);
@@ -50,6 +56,8 @@ console.log("capabilities: handleMcp route PASS");
 
 globalThis.fetch = async () => Response.json({ total_count: 2, repositories: [] });
 await assert.rejects(toolGetCapabilities(env), /inconsistent/);
+globalThis.fetch = async () => Response.redirect("https://example.invalid/", 302);
+await assert.rejects(toolGetCapabilities(env), /failed: 302/);
 globalThis.fetch = async () => new Response(null, { status: 403 });
 await assert.rejects(toolGetCapabilities(env), /failed: 403/);
 
