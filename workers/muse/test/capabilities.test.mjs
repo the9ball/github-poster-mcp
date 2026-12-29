@@ -14,6 +14,7 @@ const { toolGetCapabilities, requireAllowedRepo, TOKEN_CACHE, TOOLS, handleMcp, 
 const env = {};
 TOKEN_CACHE.token = "mock";
 TOKEN_CACHE.expiresAt = Date.now() + 3600000;
+let changeTotal = false;
 let names = Array.from({ length: 101 }, (_, i) => `owner/repo-${i}`);
 globalThis.fetch = async (url, opts) => {
   assert.equal(opts.method, "GET");
@@ -21,10 +22,14 @@ globalThis.fetch = async (url, opts) => {
   assert.equal(opts.headers.Authorization, "Bearer mock");
   const page = Number(new URL(url).searchParams.get("page"));
   assert.equal(url, `https://api.github.com/installation/repositories?per_page=100&page=${page}`);
-  return Response.json({ total_count: names.length,
+  return Response.json({ total_count: changeTotal && page === 2 ? names.length + 1 : names.length,
     repositories: names.slice((page - 1) * 100, page * 100).map(full_name => ({ full_name })) });
 };
 assert.deepEqual((await toolGetCapabilities(env)).allowed_repos, names);
+// Keep both page lengths valid so only the cross-page total check can reject this.
+changeTotal = true;
+await assert.rejects(toolGetCapabilities(env), /inconsistent installation repository list/);
+changeTotal = false;
 names = ["owner_emu/MixedCase"];
 assert.equal(await requireAllowedRepo(env, "OWNER_EMU/mixedcase"), names[0]);
 names.push("owner_emu/mixedcase");
