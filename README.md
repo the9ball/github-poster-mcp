@@ -346,6 +346,22 @@ OAuth 2.1 接続にそのまま使うものではない。今回 Dot 側に別�
   結果不明時は再試行せず対象 Issue / PR / ブランチ・コミットの状態を確認する。
   後処理 (Issue / PR クローズ、テストブランチ削除等) は別途認可を得る。今回の実装検証はモックのみ。
 
+### E. 独自ドメインと workers.dev の併用 (過渡期)
+
+| Worker | WAF を通る経路 | 従来の経路 |
+|---|---|---|
+| dot | `https://the9ball-dot-agent.the9ball.net/mcp` | `https://github-poster-dot.shaula-756.workers.dev/mcp` |
+| muse | `https://the9ball-muse-agent.the9ball.net/mcp` | Muse 用 Worker の workers.dev の URL |
+
+- WAF ルールは the9ball/cloudflare-infra で管理し、独自ドメインにだけ効く。
+  workers.dev とプレビュー URL は WAF を通らない。
+- 独自ドメインと DNS レコードは wrangler.toml の `routes` から作られる。
+  cloudflare-infra の Terraform には書かない。
+- dot は OAuth のメタデータをホストごとに返す。トークンは認可したホストでだけ
+  有効なので、独自ドメインへ接続し直すときは再認可する。従来の接続はそのまま使える。
+- GitHub OAuth App には、両方のホストの `/callback` を callback URL として登録する。
+- デプロイに使うトークンには、the9ball.net の Workers Routes の編集権限が必要。
+
 ## Dot 作成系ツール展開と R2 の順序 (所有者判断)
 
 [.dotfiles #511 の所有者判断 (2026-12-29)](https://github.com/the9ball/.dotfiles/issues/511#issuecomment-8187671859)
