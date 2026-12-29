@@ -92,3 +92,21 @@ globalThis.fetch = async url => {
   return Response.json([{ id: 1 }, { id: 2 }]);
 };
 await assert.rejects(toolGetCapabilities(app), /GITHUB_INSTALLATION_ID/);
+
+globalThis.fetch = async () => assert.fail("invalid installation ID must not be sent to GitHub");
+await assert.rejects(toolGetCapabilities({ ...app, GITHUB_INSTALLATION_ID: "1/2" }), /invalid installation ID/);
+
+const installationRequests = [];
+globalThis.fetch = async (url, options) => {
+  installationRequests.push(url);
+  if (url === "https://api.github.com/app/installations") return Response.json([{ id: 42 }]);
+  if (url === "https://api.github.com/app/installations/42/access_tokens") {
+    assert.equal(options.method, "POST");
+    return Response.json({ token: "selected", expires_at: new Date(Date.now() + 3600000).toISOString() });
+  }
+  assert.equal(url, "https://api.github.com/installation/repositories?per_page=100&page=1");
+  assert.equal(options.headers.Authorization, "Bearer selected");
+  return Response.json({ total_count: 0, repositories: [] });
+};
+assert.deepEqual((await toolGetCapabilities(app)).allowed_repos, []);
+assert.equal(installationRequests.length, 3);

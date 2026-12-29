@@ -2533,7 +2533,7 @@ async function handleMcp(env, req) {
     return jsonRpcResult(msg.id, {
       protocolVersion: "2025-03-26",
       capabilities: { tools: {} },
-      serverInfo: { name: "github-poster-mcp", version: "0.2.8" },
+      serverInfo: { name: "github-poster-mcp", version: "0.2.9" },
     });
   }
   if (msg.method === "ping") return jsonRpcResult(msg.id, {});
