@@ -130,6 +130,16 @@ assert.deepEqual(added.labels, ["bug", "muse-watch", "enhancement"]);
 assert.equal(labelPostCalls().length, 1);
 console.log("add labels PASS");
 
+// ---- ラベル付与: 一部が既に付いている場合は新しい分だけ added に入る ----
+resetStore();
+calls.length = 0;
+const addedPartial = await toolAddLabels(env, { repo: "the9ball/.dotfiles", number: 42, labels: ["bug", "enhancement"] }, props);
+assert.equal(addedPartial.changed, true);
+assert.deepEqual(addedPartial.added, ["enhancement"]);
+assert.deepEqual(addedPartial.labels, ["bug", "muse-watch", "enhancement"]);
+assert.equal(labelPostCalls().length, 1);
+console.log("add labels partial PASS");
+
 // ---- ラベル付与: すべて付いている場合は冪等 (POST せず、監査も書かない) ----
 resetStore();
 calls.length = 0;
@@ -170,6 +180,10 @@ console.log("add labels nonexistent PASS");
 await assert.rejects(
   () => toolAddLabels(env, { repo: "the9ball/.dotfiles", number: 42, labels: [] }, props),
   /labels must be an array/
+);
+await assert.rejects(
+  () => toolAddLabels(env, { repo: "the9ball/.dotfiles", number: 42, labels: [""] }, props),
+  /labels entry/
 );
 await assert.rejects(
   () => toolAddLabels(env, { repo: "the9ball/sandbox", number: 42, labels: ["bug"] }, props),

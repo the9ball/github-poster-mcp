@@ -43,7 +43,48 @@ const caps = await toolGetCapabilities(env);
 assert.deepEqual(caps.allowed_repos, names);
 assert.equal(caps.agent, "dot");
 assert.deepEqual(caps.tools, TOOLS.map(t => t.name));
-assert.ok(caps.tools.includes("github_get_capabilities"));
+const expectedTools = [
+  "github_post_comment",
+  "github_create_issue",
+  "github_create_pull_request",
+  "github_create_commit",
+  "github_create_branch",
+  "github_update_issue_body",
+  "github_update_pull_request_body",
+  "github_set_pull_request_draft",
+  "github_close_issue",
+  "github_update_comment",
+  "github_close_pull_request",
+  "github_delete_branch",
+  "github_add_labels",
+  "github_remove_label",
+  "github_create_label",
+  "github_change_pull_request_base",
+  "github_merge_branch",
+  "github_force_update_branch",
+  "github_get_issue",
+  "github_get_pull_request",
+  "github_list_issue_comments",
+  "github_get_pull_request_checks",
+  "github_get_file_contents",
+  "github_get_branch",
+  "github_list_workflow_runs",
+  "github_get_workflow_run",
+  "github_get_workflow_job_log",
+  "github_get_capabilities",
+];
+assert.deepEqual(caps.tools, expectedTools);
+const listed = await handleMcp(env, { json: async () => ({ jsonrpc: "2.0", id: 1, method: "tools/list" }) }, { login: "the9ball" });
+assert.deepEqual(listed.result.tools.map(t => t.name), expectedTools);
+assert.deepEqual(listed.result.tools.find(t => t.name === "github_create_issue").inputSchema.required, ["repo", "title", "body", "task_id", "implemented_by", "involved_ais"]);
+const initialized = await handleMcp(env, { json: async () => ({ jsonrpc: "2.0", id: 1, method: "initialize" }) }, { login: "the9ball" });
+assert.equal(initialized.result.serverInfo.version, "0.2.12");
+for (const [name, required] of [
+  ["github_create_pull_request", ["repo", "title", "body", "head", "task_id", "implemented_by", "involved_ais"]],
+  ["github_create_commit", ["repo", "branch", "message_headline", "task_id", "implemented_by", "involved_ais", "expected_head_oid"]],
+  ["github_create_branch", ["repo", "branch", "from_ref", "task_id"]],
+]) assert.deepEqual(listed.result.tools.find(t => t.name === name).inputSchema.required, required);
+
 
 // ---- handleMcp 経由の tools/call (ディスパッチの分岐を通し、監査ログを書かない) ----
 let auditPuts = 0;
