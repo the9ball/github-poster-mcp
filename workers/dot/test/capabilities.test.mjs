@@ -78,7 +78,7 @@ const listed = await handleMcp(env, { json: async () => ({ jsonrpc: "2.0", id: 1
 assert.deepEqual(listed.result.tools.map(t => t.name), expectedTools);
 assert.deepEqual(listed.result.tools.find(t => t.name === "github_create_issue").inputSchema.required, ["repo", "title", "body", "task_id", "implemented_by", "involved_ais"]);
 const initialized = await handleMcp(env, { json: async () => ({ jsonrpc: "2.0", id: 1, method: "initialize" }) }, { login: "the9ball" });
-assert.equal(initialized.result.serverInfo.version, "0.2.11");
+assert.equal(initialized.result.serverInfo.version, "0.2.12");
 for (const [name, required] of [
   ["github_create_pull_request", ["repo", "title", "body", "head", "task_id", "implemented_by", "involved_ais"]],
   ["github_create_commit", ["repo", "branch", "message_headline", "task_id", "implemented_by", "involved_ais", "expected_head_oid"]],

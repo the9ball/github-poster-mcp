@@ -355,6 +355,10 @@ const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=
 // 1 ファイルあたりの上限 (デコード後のバイト数)。createCommitOnBranch で
 // 扱える範囲に収め、巨大な内容の送信を入り口で止める。
 const MAX_FILE_BYTES = 1024 * 1024;
+// GraphQL 送信用に全 additions を再シリアライズする際の負荷を抑える。
+// デコード後合計 8 MiB (Base64 では約 10.7 MiB) に制限する。
+// すでに JSON パースされた入力自体のサイズ制限ではない。
+const MAX_TOTAL_FILE_BYTES = 8 * 1024 * 1024;
 function base64DecodedLength(s) {
   const padding = s.endsWith("==") ? 2 : s.endsWith("=") ? 1 : 0;
   return Math.floor(s.length / 4) * 3 - padding;
@@ -366,11 +370,15 @@ function requireFileChanges(args) {
   if (!Array.isArray(deletions) || deletions.length > 300) throw new Error("deletions must be an array of at most 300 entries");
   if (additions.length === 0 && deletions.length === 0) throw new Error("additions and deletions must not both be empty");
   const seen = new Set();
+  let totalFileBytes = 0;
   const normAdditions = additions.map((a, i) => {
     if (!a || typeof a !== "object") throw new Error(`additions[${i}] must be an object with path and contents`);
     requireRepoPath(a.path, `additions[${i}].path`);
     if (typeof a.contents !== "string" || !BASE64_RE.test(a.contents)) throw new Error(`additions[${i}].contents must be base64`);
-    if (base64DecodedLength(a.contents) > MAX_FILE_BYTES) throw new Error(`additions[${i}].contents exceeds the per-file limit of ${MAX_FILE_BYTES} bytes (decoded)`);
+    const bytes = base64DecodedLength(a.contents);
+    if (bytes > MAX_FILE_BYTES) throw new Error(`additions[${i}].contents exceeds the per-file limit of ${MAX_FILE_BYTES} bytes (decoded)`);
+    totalFileBytes += bytes;
+    if (totalFileBytes > MAX_TOTAL_FILE_BYTES) throw new Error(`additions contents exceed the total limit of ${MAX_TOTAL_FILE_BYTES} bytes (decoded)`);
     // createCommitOnBranch にはモード指定の項目がない。通常ファイル (100644)
     // 以外 (実行権限付きファイルの追加やモード変更) はこの道具では扱わない。
     if (a.mode !== undefined && String(a.mode) !== "100644") {
@@ -420,7 +428,7 @@ async function toolCreateCommit(env, args, props) {
       // CreateCommitOnBranchInput の形: repositoryNameWithOwner は
       // branch (CommittableBranch) の中に入れる (公式スキーマどおり)。
       branch: { repositoryNameWithOwner: repo, branchName: branch },
-      expectedHeadOid: expected_head_oid,
+      expectedHeadOid: expected_head_oid.toLowerCase(),
       message,
       fileChanges: changes,
     },
@@ -445,11 +453,12 @@ async function toolCreateBranch(env, args, props) {
   requireShortText(args && args.task_id, "task_id", 128);
   let sha;
   if (typeof from_ref === "string" && /^[0-9a-fA-F]{40}$/.test(from_ref)) {
-    sha = from_ref;
+    sha = from_ref.toLowerCase();
   } else {
     requireBranchName(from_ref, "from_ref");
     sha = await getRefShaOrNull(env, repo, from_ref);
     if (!sha) throw new Error(`from_ref branch not found: ${from_ref}`);
+    sha = sha.toLowerCase();
   }
   const repoData = await githubRequest(env, "GET", `/repos/${repo}`, undefined, "repo lookup");
   if (!repoData || typeof repoData.default_branch !== "string" || repoData.default_branch.length === 0) throw new Error("could not determine the default branch");
@@ -461,7 +470,7 @@ async function toolCreateBranch(env, args, props) {
   // (SHA を欠いた 201 {} 等) は、作成されたかどうか判断できないため、
   // 要求した SHA で補って成功扱いにせず、結果不明として扱う
   // (github_create_commit の返却 OID 検証と同じ方針)。監査ログにも残さない。
-  if (!data || data.ref !== `refs/heads/${branch}` || !data.object || data.object.sha !== sha) {
+  if (!data || data.ref !== `refs/heads/${branch}` || !data.object || typeof data.object.sha !== "string" || !/^[0-9a-fA-F]{40}$/.test(data.object.sha) || data.object.sha.toLowerCase() !== sha) {
     throw new Error("github branch creation: the request was sent but the outcome is unknown (the response did not confirm the requested ref and sha); it may already have been created, so check before retrying");
   }
   const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "dot", tool: "github_create_branch", repo, branch, sha, from_ref, task_id: args.task_id };
@@ -2117,7 +2126,7 @@ const TOOLS = [{
       repo: { type: "string", description: "owner/name" },
       title: { type: "string", description: "pull request title" },
       body: { type: "string", description: "pull request body (markdown); a footer with task_id and the AI declaration is appended automatically" },
-      head: { type: "string", description: "head branch in this repository (must already exist; branch creation is out of scope)" },
+      head: { type: "string", description: "head branch in this repository (must already exist; use github_create_branch first if needed)" },
       base: { type: "string", description: "base branch (optional; defaults to the repository's default branch)" },
       ...DECLARATION_PROPERTIES,
     },
@@ -2125,7 +2134,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_create_commit",
-  description: "Create a commit on an existing branch as this agent's GitHub App bot, via the GraphQL createCommitOnBranch mutation. The commit is authored by the bot and signed by GitHub (shown as Verified). repo must be in the GitHub App installation. Commits to the repository's default branch are rejected (branch names must be unqualified; refs/heads/... spellings are refused), and expected_head_oid (the branch's current head) is required so a moved branch fails instead of being overwritten. File contents are passed base64-encoded in additions (at most 1 MiB per file after decoding); only regular files are supported (executables and mode changes are rejected — use the conventional push path for those). For direct calls the Worker validates only what the request declares: it cannot detect a mode change relative to the branch's current tree, so mode changes must not be routed through this tool (compare the git trees before submitting; the Muse client performs that comparison but its authentication is Muse-specific). Co-Authored-By trailers are generated from involved_ais (entries must be in 'Name <email>' form; only the authoring bot itself, matched by its exact name and email, is excluded), and the message must not contain Co-Authored-By lines of its own. task_id and a declaration of all involved AIs are required.",
+  description: "Create a commit on an existing branch as this agent's GitHub App bot, via the GraphQL createCommitOnBranch mutation. The commit is authored by the bot and signed by GitHub (shown as Verified). repo must be in the GitHub App installation. Commits to the repository's default branch are rejected (branch names must be unqualified; refs/heads/... spellings are refused), and expected_head_oid (the branch's current head) is required so a moved branch fails instead of being overwritten. File contents are passed base64-encoded in additions (at most 1 MiB per file and 8 MiB total after decoding); only regular files are supported (executables and mode changes are rejected — use the conventional push path for those). For direct calls the Worker validates only what the request declares: it cannot detect a mode change relative to the branch's current tree, so mode changes must not be routed through this tool (compare the git trees before submitting; the Muse client performs that comparison but its authentication is Muse-specific). Co-Authored-By trailers are generated from involved_ais (entries must be in 'Name <email>' form; only the authoring bot itself, matched by its exact name and email, is excluded), and the message must not contain Co-Authored-By lines of its own. task_id and a declaration of all involved AIs are required.",
   inputSchema: {
     type: "object",
     properties: {
@@ -2466,7 +2475,7 @@ async function handleMcp(env, req, props) {
     return jsonRpcResult(msg.id, {
       protocolVersion: "2025-03-26",
       capabilities: { tools: {} },
-      serverInfo: { name: "github-poster-mcp", version: "0.2.11" },
+      serverInfo: { name: "github-poster-mcp", version: "0.2.12" },
     });
   }
   if (msg.method === "ping") return jsonRpcResult(msg.id, {});

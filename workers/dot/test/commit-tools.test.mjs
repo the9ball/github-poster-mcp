@@ -170,6 +170,12 @@ assert.equal(requireFileChanges({ additions: [{ path: "ok.bin", contents: Buffer
 assert.deepEqual(requireFileChanges({ additions: [{ path: "a.txt", contents: b64("x"), mode: "100644" }] }),
   { additions: [{ path: "a.txt", contents: b64("x") }], deletions: [] });
 assert.deepEqual(requireFileChanges({ deletions: ["old.txt"] }), { additions: [], deletions: [{ path: "old.txt" }] });
+// 合計上限の境界: 1 MiB を 8 ファイルで共有し、追加 1 byte のときだけ拒否。
+const maxFile = Buffer.alloc(1024 * 1024).toString("base64");
+const exactTotal = Array.from({ length: 8 }, (_, i) => ({ path: `boundary-${i}.bin`, contents: maxFile }));
+const exceedsTotal = [...exactTotal, { path: "extra.bin", contents: b64("x") }];
+assert.equal(requireFileChanges({ additions: exactTotal }).additions.length, 8);
+assert.throws(() => requireFileChanges({ additions: exceedsTotal }), /total limit of 8388608 bytes/);
 console.log("file changes validation PASS");
 
 // ---- コミット作成: 正常系の payload (GraphQL 変数) ----
@@ -207,6 +213,9 @@ assert.equal(graphqlCalls()[0].opts.headers.Authorization, "Bearer test-token");
   assert.equal(userCall.opts.headers.Authorization, "Bearer test-token",
     "GET /users uses the installation token, not the App JWT");
 }
+calls.length = 0;
+await toolCreateCommit(env, { ...COMMIT_ARGS, expected_head_oid: HEAD.toUpperCase() });
+assert.equal(JSON.parse(graphqlCalls()[0].opts.body).variables.input.expectedHeadOid, HEAD);
 console.log("create commit PASS");
 
 // ---- コミット作成: 拒否系 (GraphQL へは投げない) ----
@@ -228,6 +237,8 @@ await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, implemented_b
 await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, additions: [{ path: "run.sh", contents: b64("x"), mode: "100755" }] }), /only regular files/);
 await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, additions: [], deletions: [] }), /must not both be empty/);
 assert.equal(graphqlCalls().length, 0, "no GraphQL call on rejection");
+await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, additions: exceedsTotal }), /total limit of 8388608 bytes/);
+assert.equal(graphqlCalls().length, 0, "no GraphQL mutation when total cap exceeded");
 console.log("create commit rejection PASS");
 
 // ---- コミット作成: 結果不明な失敗の文言 ----
@@ -408,9 +419,27 @@ const refPost = calls.find((c) => c.url.endsWith("/git/refs"));
 assert.deepEqual(JSON.parse(refPost.opts.body), { ref: "refs/heads/new-branch", sha: HEAD });
 const br2 = await toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "oid-branch", from_ref: HEAD, task_id: "TASK-1" });
 assert.equal(br2.sha, HEAD);
-// ".." を含むがセグメント自体は ".." でない名前 (a..b) は従来どおり通る
-const brDots = await toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "a..b/c", from_ref: HEAD, task_id: "TASK-1" });
-assert.equal(brDots.branch, "a..b/c");
+// 有効なドットとスラッシュを含むブランチ名を使う。
+const brDots = await toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "a.b/c", from_ref: HEAD, task_id: "TASK-1" });
+assert.equal(brDots.branch, "a.b/c");
+calls.length = 0;
+const upper = await toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "upper-oid", from_ref: HEAD.toUpperCase(), task_id: "TASK-1" });
+assert.equal(upper.sha, HEAD);
+assert.equal(JSON.parse(calls.find(c => c.url.endsWith("/git/refs")).opts.body).sha, HEAD);
+globalThis.fetch = async (url, opts = {}) => {
+  if (url.endsWith("/git/ref/heads/upper-source")) {
+    return jsonResponse(200, { ref: "refs/heads/upper-source", object: { sha: HEAD.toUpperCase() } });
+  }
+  if (url.endsWith("/git/refs") && opts.method === "POST") {
+    const payload = JSON.parse(opts.body);
+    assert.equal(payload.sha, HEAD);
+    return jsonResponse(201, { ref: payload.ref, object: { sha: HEAD.toUpperCase() } });
+  }
+  return defaultFetch(url, opts);
+};
+const upperSource = await toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "from-upper", from_ref: "upper-source", task_id: "TASK-1" });
+assert.equal(upperSource.sha, HEAD);
+globalThis.fetch = defaultFetch;
 console.log("create branch PASS");
 
 // ---- ブランチ名の URL エンコード: # や % を含む名前はエンコードして引く ----
