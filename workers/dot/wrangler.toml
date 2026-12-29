@@ -3,6 +3,13 @@ main = "src/index.js"
 compatibility_date = "2026-12-01"
 workers_dev = true
 
+# 過渡期は workers.dev と独自ドメインの両方で公開する (routes を書くと workers_dev の
+# 既定値が false になるため、上の true は消さない)。WAF が効くのは独自ドメインだけ。
+# DNS レコードは Cloudflare が自動で作るので、cloudflare-infra の Terraform には書かない。
+[[routes]]
+pattern = "the9ball-dot-agent.the9ball.net"
+custom_domain = true
+
 # OAuth 認可層 (workers-oauth-provider) が認可コード・トークンの保存に使う KV。
 # id は作成済みの OAUTH_KV 名前空間 (github-poster-dot-oauth)。
 [[kv_namespaces]]
@@ -21,7 +28,9 @@ ALLOWED_GITHUB_LOGINS = "the9ball"
 GITHUB_APP_ID = "6405974"
 # GITHUB_APP_ID / GITHUB_INSTALLATION_ID は vars か secret、
 # GITHUB_APP_PRIVATE_KEY は必ず secret で設定する (平文で置かない)。
-# GitHub OAuth App の GITHUB_CLIENT_ID は vars か secret、
+# GitHub OAuth App の Client ID (公開情報)。画面で追加した変数は wrangler deploy で
+# 消えるため、ここに書く。
+GITHUB_CLIENT_ID = "Ov23li2eSmSHBww7Drq2"
 # GITHUB_CLIENT_SECRET は必ず secret で設定する (平文で置かない)。
 
 # Worker Previews 用 (App ID は公開情報)

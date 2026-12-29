@@ -18,9 +18,11 @@
 
 import OAuthProvider, { AuthorizationError, authorizationErrorRedirect } from "@cloudflare/workers-oauth-provider";
 
-// デプロイ先オリジン。発行トークンの audience はこのオリジンの /mcp に束縛される。
-// カスタムドメインへ移す場合はここを変更し、GitHub OAuth App の callback も合わせる。
-const WORKER_ORIGIN = "https://github-poster-dot.shaula-756.workers.dev";
+// 公開オリジン。発行トークンの audience は、認可したオリジンの /mcp に束縛される。
+// 過渡期は workers.dev と独自ドメイン (WAF を通る経路) の両方で受ける。
+// 追加・変更するときは GitHub OAuth App の callback URL (<オリジン>/callback) も合わせる。
+const WORKERS_DEV_ORIGIN = "https://github-poster-dot.shaula-756.workers.dev";
+const CUSTOM_DOMAIN_ORIGIN = "https://the9ball-dot-agent.the9ball.net";
 const GITHUB_AUTHORIZE_URL = "https://github.com/login/oauth/authorize";
 const GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token";
 const GITHUB_USER_URL = "https://api.github.com/user";
@@ -2672,17 +2674,38 @@ const DefaultHandler = {
   },
 };
 
-export default new OAuthProvider({
-  apiRoute: "/mcp",
-  apiHandler: McpApiHandler,
-  defaultHandler: DefaultHandler,
-  authorizeEndpoint: "/authorize",
-  tokenEndpoint: "/oauth/token",
-  clientRegistrationEndpoint: "/oauth/register",
-  scopesSupported: [POST_SCOPE, "offline_access"],
-  requiredScopes: [POST_SCOPE],
-  resourceMetadata: {
-    resource: `${WORKER_ORIGIN}/mcp`,
-    authorization_servers: [WORKER_ORIGIN],
+// ライブラリは resourceMetadata を 1 つのオリジンに固定するため、オリジンごとに
+// プロバイダーを分ける。KV は共有するが、トークンと grant は発行元のオリジンでだけ有効。
+function createProvider(origin) {
+  return new OAuthProvider({
+    apiRoute: "/mcp",
+    apiHandler: McpApiHandler,
+    defaultHandler: DefaultHandler,
+    authorizeEndpoint: "/authorize",
+    tokenEndpoint: "/oauth/token",
+    clientRegistrationEndpoint: "/oauth/register",
+    scopesSupported: [POST_SCOPE, "offline_access"],
+    requiredScopes: [POST_SCOPE],
+    resourceMetadata: {
+      resource: `${origin}/mcp`,
+      authorization_servers: [origin],
+    },
+  });
+}
+
+const defaultProvider = createProvider(WORKERS_DEV_ORIGIN);
+const providersByHost = new Map([
+  [new URL(WORKERS_DEV_ORIGIN).hostname, defaultProvider],
+  [new URL(CUSTOM_DOMAIN_ORIGIN).hostname, createProvider(CUSTOM_DOMAIN_ORIGIN)],
+]);
+
+export default {
+  fetch(req, env, ctx) {
+    // プレビュー URL など未登録のホストは、これまでどおり workers.dev 用で扱う。
+    const provider = providersByHost.get(new URL(req.url).hostname) || defaultProvider;
+    // ライブラリは env.OAUTH_PROVIDER が未設定のときだけ自身のヘルパーを書き込む。
+    // env は同じ isolate のリクエスト間で共有され得るので、別ホストのヘルパーが
+    // 残らないよう、リクエストごとに複製して渡す。
+    return provider.fetch(req, { ...env }, ctx);
   },
-});
+};

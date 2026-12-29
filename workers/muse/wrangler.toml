@@ -3,6 +3,13 @@ main = "src/index.js"
 compatibility_date = "2026-12-01"
 workers_dev = true
 
+# 過渡期は workers.dev と独自ドメインの両方で公開する (routes を書くと workers_dev の
+# 既定値が false になるため、上の true は消さない)。WAF が効くのは独自ドメインだけ。
+# DNS レコードは Cloudflare が自動で作るので、cloudflare-infra の Terraform には書かない。
+[[routes]]
+pattern = "the9ball-muse-agent.the9ball.net"
+custom_domain = true
+
 # 監査ログ用 KV (任意。作成後に id を入れる。未設定でも console ログのみで動作)
 # [[kv_namespaces]]
 # binding = "AUDIT"
