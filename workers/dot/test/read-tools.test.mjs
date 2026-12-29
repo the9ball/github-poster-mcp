@@ -15,7 +15,6 @@ const { toolGetIssue, toolGetPullRequest, toolListIssueComments, toolGetPullRequ
 // ---- テスト用 env と fetch スタブ ----
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const env = {
-  ALLOWED_REPOS: "the9ball/.dotfiles,the9ball/github-poster-mcp",
   GITHUB_APP_ID: "6405974",
   GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
   GITHUB_INSTALLATION_ID: "67890",
@@ -67,6 +66,11 @@ function jsonResponse(status, obj) {
   return { ok: status >= 200 && status < 300, status, json: async () => obj, text: async () => JSON.stringify(obj) };
 }
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   const method = opts.method || "GET";
   calls.push({ url, opts, method });
   allCalls.push({ url, opts, method });
@@ -461,14 +465,14 @@ await assert.rejects(
 );
 console.log("get branch PASS");
 
-// ---- allowlist: 全ツールで対象外リポジトリを拒否する ----
-await assert.rejects(() => toolGetIssue(env, { repo: "the9ball/sandbox", number: 7 }, props), /allowlist/);
-await assert.rejects(() => toolGetPullRequest(env, { repo: "the9ball/sandbox", number: 11 }, props), /allowlist/);
-await assert.rejects(() => toolListIssueComments(env, { repo: "the9ball/sandbox", number: 7 }, props), /allowlist/);
-await assert.rejects(() => toolGetPullRequestChecks(env, { repo: "the9ball/sandbox", number: 11 }, props), /allowlist/);
-await assert.rejects(() => toolGetFileContents(env, { repo: "the9ball/sandbox", path: "docs/hello.txt" }, props), /allowlist/);
-await assert.rejects(() => toolGetBranch(env, { repo: "the9ball/sandbox", branch: "main" }, props), /allowlist/);
-console.log("read tools allowlist PASS");
+// ---- installation: 全ツールで対象外リポジトリを拒否する ----
+await assert.rejects(() => toolGetIssue(env, { repo: "the9ball/sandbox", number: 7 }, props), /installation/);
+await assert.rejects(() => toolGetPullRequest(env, { repo: "the9ball/sandbox", number: 11 }, props), /installation/);
+await assert.rejects(() => toolListIssueComments(env, { repo: "the9ball/sandbox", number: 7 }, props), /installation/);
+await assert.rejects(() => toolGetPullRequestChecks(env, { repo: "the9ball/sandbox", number: 11 }, props), /installation/);
+await assert.rejects(() => toolGetFileContents(env, { repo: "the9ball/sandbox", path: "docs/hello.txt" }, props), /installation/);
+await assert.rejects(() => toolGetBranch(env, { repo: "the9ball/sandbox", branch: "main" }, props), /installation/);
+console.log("read tools installation PASS");
 
 // ---- 読み取り専用であること: 認証以外の呼び出しはすべて GET で、監査ログも書かない ----
 assert.ok(allCalls.length > 0);

@@ -13,7 +13,7 @@
 - Worker が JWT (RS256) 署名 → installation token 発行 → GitHub API 投稿を行う。
   GitHub の秘密鍵は PKCS#1 形式で配布されるため、WebCrypto 用に PKCS#8 へ変換する
   ロジックを内蔵 (workers/muse/test/keyconv.test.mjs で検証済み)。
-- ガード: 投稿先リポジトリは ALLOWED_REPOS の allowlist 制。Muse 用 Worker のツールは
+- ガード: 読み書きの対象は GitHub App のインストール範囲に限定する。Muse 用 Worker のツールは
   コメント投稿、Issue / PR 作成、bot 名義コミット、ブランチ作成、本文更新
   (Issue / PR)、Ready / Draft 切り替え、Issue クローズ、コメント編集
   (自 App の bot の投稿のみ)、PR クローズ、ブランチ削除 (先端 OID 照合つき)、
@@ -29,7 +29,7 @@
   ラベル作成、PR の base 変更、ブランチマージ、ブランチ先端の force 更新と
   読み取り専用ツール (書き込み系と同じ 9 本) で、Issue / PR の作成系ツールは含まない (ラベル作成は
   運用ラベルの作成であり、リポジトリ設定の変更ではないため、書き込み系ツールと
-  同様に両 Worker へ実装する)。照会が返すのは Worker の設定上の対応範囲 (allowlist と公開ツールの一覧)
+  同様に両 Worker へ実装する)。照会が返すのは インストール対象と公開ツールの一覧
   であり、操作の認可や GitHub App のインストール権限を付与・保証するものではない。
   作成系ツールのうち Issue / PR 作成は task_id と関与したすべての AI の申告
   (implemented_by / involved_ais) が必須で、本文末尾に固定書式フッターを自動
@@ -101,8 +101,7 @@
   PR の使用状況を確認する)。この使用状況の確認は、そのリポジトリ宛ての
   PR だけを対象とする。fork の関係にある別のリポジトリ宛てに、この
   リポジトリのブランチを head として出された PR は検出できないため、
-  fork 関係のあるリポジトリを許可リストへ加える場合は、先にこの確認の
-  対象を広げる必要がある。削除後は ref が消えている
+  fork 元・先や fork 関係を判定できないリポジトリでは削除を拒否する。削除後は ref が消えている
   ことを再確認してから成功とし、再確認で ref の状態が判定できない場合
   (不正な応答・通信失敗) は結果不明として扱う。
 - ラベル (github_add_labels / github_remove_label / github_create_label): 付与は、
@@ -171,7 +170,7 @@
   github_list_issue_comments / github_get_pull_request_checks /
   github_get_file_contents / github_get_branch): PAT の完全代替に向けた
   読み取り専用ツール群。両 Worker に実装する。書き込みは一切行わず、
-  GitHub API の呼び出しはすべて GET のみで、ALLOWED_REPOS の制限は
+  GitHub API の呼び出しはすべて GET のみで、インストール範囲の制限は
   書き込み系と同様に適用する。監査ログは書かない
   (github_get_capabilities と同じ扱いで、本文などの大きなデータも
   ログへ残さない)。応答は対象そのものであること (番号・ID・SHA の一致)
@@ -284,8 +283,13 @@ GITHUB_TOKEN も使える)。
 4. Create GitHub App。作成後に App ID を控える。
 5. Private keys → Generate a private key で .pem をダウンロード (秘密鍵ファイル。
    チャットに貼らない。次の C で本人が直接 secret 登録する)。
-6. Install App → 対象アカウントに、Only select repositories で the9ball/.dotfiles
-   だけを選んでインストールする。
+6. Install App → 対象アカウントに、Only select repositories で必要なリポジトリだけを選ぶ。
+   All repositories を選ぶと将来追加されるものも含めて全件が操作対象になる。
+   複数のインストールがある場合は各 Worker に GITHUB_INSTALLATION_ID を指定する。
+   未指定時はインストールが 1 件のときだけ自動選択する。
+   各ツールは毎回 GET /installation/repositories で全ページを照会する。
+   一覧はキャッシュせず、取得失敗時は操作を拒否する。既存のトークンは有効期限の
+   2 分前まで再利用する。移行前に両 App の選択範囲を確認すること。
 
 ### B. Cloudflare 側 (案内時に実施)
 

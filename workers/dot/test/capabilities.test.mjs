@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from "node:crypto";
 import assert from "node:assert";
 
 // src/index.js からツール実装・TOOLS・handleMcp を取り出す
@@ -8,36 +9,30 @@ const start = src.indexOf("const TOKEN_CACHE");
 const end = src.indexOf("const McpApiHandler");
 assert.ok(start >= 0 && end > start, "extraction markers found");
 const code = src.slice(start, end) +
-  "\n;({ toolGetCapabilities, parseAllowlist, TOOLS, handleMcp });";
-const { toolGetCapabilities, parseAllowlist, TOOLS, handleMcp } = eval(code);
+  "\n;({ toolGetCapabilities, TOKEN_CACHE, TOOLS, handleMcp });";
+const { toolGetCapabilities, TOKEN_CACHE, TOOLS, handleMcp } = eval(code);
 
-// 副作用の検証: capabilities は fetch を一切呼ばない
-let fetchCalls = 0;
-globalThis.fetch = async () => { fetchCalls++; throw new Error("fetch must not be called"); };
-
-// ---- allowlist の反映 ----
-const env = { ALLOWED_REPOS: "the9ball/.dotfiles, the9ball/github-poster-mcp", AGENT_NAME: "dot" };
-const caps = toolGetCapabilities(env);
+const env = {};
+TOKEN_CACHE.token = "mock";
+TOKEN_CACHE.expiresAt = Date.now() + 3600000;
+let names = Array.from({ length: 101 }, (_, i) => `owner/repo-${i}`);
+globalThis.fetch = async (url, opts) => {
+  assert.equal(opts.method, "GET");
+  assert.equal(opts.headers.Authorization, "Bearer mock");
+  const page = Number(new URL(url).searchParams.get("page"));
+  assert.equal(url, `https://api.github.com/installation/repositories?per_page=100&page=${page}`);
+  return Response.json({ total_count: names.length,
+    repositories: names.slice((page - 1) * 100, page * 100).map(full_name => ({ full_name })) });
+};
+assert.deepEqual((await toolGetCapabilities(env)).allowed_repos, names);
+names = [];
+assert.deepEqual((await toolGetCapabilities(env)).allowed_repos, []);
+names = ["the9ball/fxtwitter-mcp"];
+const caps = await toolGetCapabilities(env);
+assert.deepEqual(caps.allowed_repos, names);
 assert.equal(caps.agent, "dot");
-assert.deepEqual(caps.allowed_repos, ["the9ball/.dotfiles", "the9ball/github-poster-mcp"]);
-assert.deepEqual(caps.allowed_repos, parseAllowlist(env));
-// 未対応リポジトリは含まれない
-assert.ok(!caps.allowed_repos.includes("the9ball/sandbox"));
-assert.equal(fetchCalls, 0);
-console.log("capabilities: allowlist reflected PASS");
-
-// ---- ツール一覧 (github_get_capabilities 自身を含む全ツール) ----
-assert.deepEqual(caps.tools, TOOLS.map((t) => t.name));
+assert.deepEqual(caps.tools, TOOLS.map(t => t.name));
 assert.ok(caps.tools.includes("github_get_capabilities"));
-assert.equal(caps.tools.length, TOOLS.length);
-console.log("capabilities: tool list PASS");
-
-// ---- ALLOWED_REPOS 未設定時は空配列、agent は既定値 ----
-const empty = toolGetCapabilities({});
-assert.deepEqual(empty.allowed_repos, []);
-assert.equal(empty.agent, "dot");
-assert.equal(fetchCalls, 0);
-console.log("capabilities: empty allowlist PASS");
 
 // ---- handleMcp 経由の tools/call (ディスパッチの分岐を通し、監査ログを書かない) ----
 let auditPuts = 0;
@@ -51,5 +46,18 @@ assert.equal(routed.error, undefined);
 assert.equal(routed.result.isError, undefined);
 assert.deepEqual(JSON.parse(routed.result.content[0].text), caps);
 assert.equal(auditPuts, 0);
-assert.equal(fetchCalls, 0);
 console.log("capabilities: handleMcp route PASS");
+
+globalThis.fetch = async () => Response.json({ total_count: 2, repositories: [] });
+await assert.rejects(toolGetCapabilities(env), /inconsistent/);
+globalThis.fetch = async () => new Response(null, { status: 403 });
+await assert.rejects(toolGetCapabilities(env), /failed: 403/);
+
+TOKEN_CACHE.token = null;
+const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const app = { GITHUB_APP_ID: "1", GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }) };
+globalThis.fetch = async url => {
+  assert.equal(url, "https://api.github.com/app/installations");
+  return Response.json([{ id: 1 }, { id: 2 }]);
+};
+await assert.rejects(toolGetCapabilities(app), /GITHUB_INSTALLATION_ID/);

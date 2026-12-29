@@ -19,7 +19,6 @@ const { handleMcp } = eval(mcpCode);
 // ---- テスト用 env と fetch スタブ (対象の状態を保持する) ----
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const env = {
-  ALLOWED_REPOS: "the9ball/.dotfiles,the9ball/github-poster-mcp",
   GITHUB_APP_ID: "6405395",
   GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
   GITHUB_INSTALLATION_ID: "12345",
@@ -53,6 +52,11 @@ function jsonResponse(status, obj) {
   return { ok: status >= 200 && status < 300, status, json: async () => obj, text: async () => JSON.stringify(obj) };
 }
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   const method = opts.method || "GET";
   calls.push({ url, opts, method });
   if (url.includes("/access_tokens")) {
@@ -173,7 +177,7 @@ assert.equal(auditPuts.length, 0);
 assert.deepEqual(store.issueLabels.map((l) => l.name), ["bug", "muse-watch"]);
 console.log("add labels nonexistent PASS");
 
-// ---- ラベル付与: 入力検証と allowlist ----
+// ---- ラベル付与: 入力検証と installation ----
 await assert.rejects(
   () => toolAddLabels(env, { repo: "the9ball/.dotfiles", number: 42, labels: [] }),
   /labels must be an array/
@@ -184,7 +188,7 @@ await assert.rejects(
 );
 await assert.rejects(
   () => toolAddLabels(env, { repo: "the9ball/sandbox", number: 42, labels: ["bug"] }),
-  /allowlist/
+  /installation/
 );
 console.log("add labels validation PASS");
 
@@ -238,7 +242,7 @@ await assert.rejects(
 removeLabelOverride = null;
 await assert.rejects(
   () => toolRemoveLabel(env, { repo: "the9ball/sandbox", number: 42, label: "bug" }),
-  /allowlist/
+  /installation/
 );
 console.log("remove label response verification PASS");
 
@@ -292,7 +296,7 @@ assert.equal(store.repoLabels.bug.description, "Something isn't working");
 assert.equal(labelCreateCalls().length, 0);
 console.log("create label conflict PASS");
 
-// ---- ラベル作成: 入力検証と allowlist ----
+// ---- ラベル作成: 入力検証と installation ----
 await assert.rejects(
   () => toolCreateLabel(env, { repo: "the9ball/.dotfiles", name: "x", color: "red" }),
   /color must be/
@@ -307,7 +311,7 @@ await assert.rejects(
 );
 await assert.rejects(
   () => toolCreateLabel(env, { repo: "the9ball/sandbox", name: "x", color: "aabbcc" }),
-  /allowlist/
+  /installation/
 );
 console.log("create label validation PASS");
 

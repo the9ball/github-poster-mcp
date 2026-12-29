@@ -11,7 +11,7 @@
 // 行う (許可ログインは env.ALLOWED_GITHUB_LOGINS のみ)。GitHub App の秘密鍵は
 // Worker の secret にのみ置く。
 //
-// 対象リポジトリは env.ALLOWED_REPOS (カンマ区切り) の allowlist 制。
+// 対象リポジトリは GitHub App のインストール範囲に限定。
 // 認可フロー: GET /authorize (同意画面) -> POST /authorize (GitHub へリダイレクト)
 // -> GET /callback (code 交換 + ログイン照合) -> クライアントへ code 発行。
 // /mcp は OAuthProvider が発行したアクセストークン必須 (Bearer 併用はしない)。
@@ -94,9 +94,10 @@ async function getInstallationToken(env) {
     const res = await fetch("https://api.github.com/app/installations", { headers });
     if (!res.ok) throw new Error(`list installations failed: ${res.status}`);
     const list = await res.json();
-    if (!Array.isArray(list) || list.length === 0) throw new Error("no installations found for this app");
+    if (!Array.isArray(list) || list.length !== 1) throw new Error("set GITHUB_INSTALLATION_ID unless exactly one installation exists");
     installationId = String(list[0].id);
   }
+  if (!/^[1-9][0-9]*$/.test(installationId)) throw new Error("invalid installation ID");
   const res = await fetch(`https://api.github.com/app/installations/${installationId}/access_tokens`, { method: "POST", headers });
   if (!res.ok) throw new Error(`create installation token failed: ${res.status} ${await res.text()}`);
   const data = await res.json();
@@ -106,14 +107,36 @@ async function getInstallationToken(env) {
 }
 
 // ---- ツール実装 ----
-function parseAllowlist(env) {
-  return (env.ALLOWED_REPOS || "").split(",").map((s) => s.trim()).filter(Boolean);
+// Never cache membership. Discard incomplete or inconsistent snapshots.
+async function installationRepos(env) {
+  const token = await getInstallationToken(env);
+  const headers = { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp" };
+  const names = new Set();
+  let total;
+  for (let page = 1; ; page++) {
+    const res = await fetch(`https://api.github.com/installation/repositories?per_page=100&page=${page}`,
+      { method: "GET", headers, redirect: "error" });
+    if (!res.ok) throw new Error(`list installation repositories failed: ${res.status}`);
+    const { total_count, repositories } = await res.json();
+    if (page === 1) total = total_count;
+    if (!Number.isSafeInteger(total) || total < 0 || total !== total_count ||
+        !Array.isArray(repositories) || repositories.length !== Math.min(100, total - names.size)) {
+      throw new Error("inconsistent installation repository list");
+    }
+    for (const repo of repositories) {
+      const name = repo?.full_name;
+      if (typeof name !== "string" || !/^[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+$/.test(name) || names.has(name)) {
+        throw new Error("invalid installation repository");
+      }
+      names.add(name);
+    }
+    if (names.size === total) return [...names];
+  }
 }
 
 async function toolPostComment(env, args, props) {
-  const allowed = parseAllowlist(env);
   const { repo, number, body, task_id } = args || {};
-  if (!allowed.includes(repo)) throw new Error(`repo not in allowlist: ${repo}`);
+  await requireAllowedRepo(env, repo);
   if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
   if (typeof body !== "string" || body.length === 0 || body.length > 60000) throw new Error("body must be 1..60000 chars");
   const token = await getInstallationToken(env);
@@ -137,9 +160,9 @@ async function toolPostComment(env, args, props) {
 // 作成時の全 AI 申告フッターがある場合は同一フッターの保持を必須にする。
 const FOOTER_MARKER = "<!-- github-poster-mcp:footer -->";
 
-function requireAllowedRepo(env, repo) {
-  if (typeof repo !== "string" || !parseAllowlist(env).includes(repo)) {
-    throw new Error(`repo not in allowlist: ${repo}`);
+async function requireAllowedRepo(env, repo) {
+  if (typeof repo !== "string" || !(await installationRepos(env)).includes(repo)) {
+    throw new Error("repo not in installation");
   }
 }
 
@@ -350,7 +373,7 @@ function extractDeclarationFooter(body) {
 
 async function toolUpdateBody(env, args, props, kind) {
   const { repo, number, title, body, task_id } = args || {};
-  requireAllowedRepo(env, repo);
+  await requireAllowedRepo(env, repo);
   requireNumber(number);
   const hasTitle = title !== undefined;
   const hasBody = body !== undefined;
@@ -423,7 +446,7 @@ const CONVERT_TO_DRAFT_MUTATION =
 
 async function toolSetPullRequestDraft(env, args, props) {
   const { repo, number, draft, task_id } = args || {};
-  requireAllowedRepo(env, repo);
+  await requireAllowedRepo(env, repo);
   requireNumber(number);
   if (typeof draft !== "boolean") throw new Error("draft must be a boolean (true: convert to draft, false: mark ready for review)");
   const pr = await githubRequest(env, "GET", `/repos/${repo}/pulls/${number}`, undefined, "pull request lookup");
@@ -453,7 +476,7 @@ async function toolSetPullRequestDraft(env, args, props) {
 
 async function toolCloseIssue(env, args, props) {
   const { repo, number, task_id } = args || {};
-  requireAllowedRepo(env, repo);
+  await requireAllowedRepo(env, repo);
   requireNumber(number);
   const stateReason = args.state_reason === undefined ? "completed" : args.state_reason;
   if (stateReason !== "completed" && stateReason !== "not_planned") {
@@ -486,7 +509,7 @@ async function toolCloseIssue(env, args, props) {
 // 応答の事後確認も行う。
 async function toolUpdateComment(env, args, props) {
   const { repo, comment_id, body, task_id } = args || {};
-  requireAllowedRepo(env, repo);
+  await requireAllowedRepo(env, repo);
   if (!Number.isInteger(comment_id) || comment_id <= 0) throw new Error("comment_id must be a positive integer");
   if (typeof body !== "string" || body.length === 0 || body.length > 60000) throw new Error("body must be 1..60000 chars");
   requireSha256(args.expected_body_sha256, "expected_body_sha256");
@@ -517,7 +540,7 @@ async function toolUpdateComment(env, args, props) {
 // 既に閉じている PR では何もせず changed: false を返す (冪等)。
 async function toolClosePullRequest(env, args, props) {
   const { repo, number, task_id } = args || {};
-  requireAllowedRepo(env, repo);
+  await requireAllowedRepo(env, repo);
   requireNumber(number);
   const current = await githubRequest(env, "GET", `/repos/${repo}/pulls/${number}`, undefined, "pull request lookup");
   if (current && current.state === "closed") {
@@ -558,7 +581,7 @@ const ZERO_OID = "0".repeat(40);
 
 async function toolDeleteBranch(env, args, props) {
   const { repo, branch, task_id } = args || {};
-  requireAllowedRepo(env, repo);
+  await requireAllowedRepo(env, repo);
   if (typeof branch !== "string" || branch.length === 0 || branch.length > 255 || /\s/.test(branch) || branch.startsWith("refs/") ||
       branch.split("/").some((seg) => seg === "" || seg === "." || seg === "..")) {
     throw new Error("branch must be an unqualified branch name without whitespace (1..255 chars)");
@@ -569,6 +592,10 @@ async function toolDeleteBranch(env, args, props) {
   const repoData = await githubRequest(env, "GET", `/repos/${repo}`, undefined, "repo lookup");
   if (typeof repoData.default_branch !== "string" || repoData.default_branch.length === 0) throw new Error("could not determine the default branch");
   if (branch === repoData.default_branch) throw new Error("the default branch cannot be deleted");
+  // The PR check below cannot see open PRs targeting another repository.
+  if (repoData.fork !== false || repoData.forks_count !== 0 || repoData.network_count !== 0) {
+    throw new Error("cannot rule out cross-repository PRs in a fork network");
+  }
   if (typeof repoData.node_id !== "string" || repoData.node_id.length === 0) throw new Error("could not determine the repository id");
   const current = await getRefShaOrNull(env, repo, branch);
   if (!current) throw new Error(`branch not found: ${branch}`);
@@ -677,7 +704,7 @@ function labelDescriptionOf(label) {
 
 async function toolAddLabels(env, args, props) {
   const { repo, number, task_id } = args || {};
-  requireAllowedRepo(env, repo);
+  await requireAllowedRepo(env, repo);
   requireNumber(number);
   const labels = args && args.labels;
   if (!Array.isArray(labels) || labels.length === 0 || labels.length > 100) {
@@ -731,7 +758,7 @@ async function toolAddLabels(env, args, props) {
 
 async function toolRemoveLabel(env, args, props) {
   const { repo, number, label, task_id } = args || {};
-  requireAllowedRepo(env, repo);
+  await requireAllowedRepo(env, repo);
   requireNumber(number);
   requireLabelName(label, "label");
   const current = await githubRequest(env, "GET", `/repos/${repo}/issues/${number}`, undefined, "issue / pull request lookup");
@@ -791,7 +818,7 @@ async function getLabelOrNull(env, repo, name) {
 
 async function toolCreateLabel(env, args, props) {
   const { repo, name, task_id } = args || {};
-  requireAllowedRepo(env, repo);
+  await requireAllowedRepo(env, repo);
   requireLabelName(name, "name");
   const color = requireLabelColor(args && args.color);
   let description = "";
@@ -854,7 +881,7 @@ function requireBranchName(value, name) {
 
 async function toolChangePullRequestBase(env, args, props) {
   const { repo, number, base, task_id } = args || {};
-  requireAllowedRepo(env, repo);
+  await requireAllowedRepo(env, repo);
   requireNumber(number);
   requireBranchName(base, "base");
   requireBranchName(args && args.expected_base, "expected_base");
@@ -953,7 +980,7 @@ async function getBranchComparison(env, repo, baseOid, headOid) {
 
 async function toolMergeBranch(env, args, props) {
   const { repo, base, head, task_id } = args || {};
-  requireAllowedRepo(env, repo);
+  await requireAllowedRepo(env, repo);
   requireBranchName(base, "base");
   requireBranchName(head, "head");
   if (!isCommitOid(args && args.expected_base_oid)) {
@@ -1064,7 +1091,7 @@ async function getCommitOrNull(env, repo, oid) {
 
 async function toolForceUpdateBranch(env, args, props) {
   const { repo, branch, task_id } = args || {};
-  requireAllowedRepo(env, repo);
+  await requireAllowedRepo(env, repo);
   requireBranchName(branch, "branch");
   if (!isCommitOid(args && args.expected_oid)) {
     throw new Error("expected_oid must be a 40-char hex commit OID");
@@ -1122,7 +1149,7 @@ async function toolForceUpdateBranch(env, args, props) {
 // ---- 読み取り系ツール ----
 // muse Worker と同じ設計 (.dotfiles Issue #511): PAT の完全代替に向けた
 // 読み取り専用ツール群。書き込みは一切行わず、GitHub API の呼び出しは
-// すべて GET のみ。ALLOWED_REPOS の制限は書き込み系と同様に適用する。
+// すべて GET のみ。インストール範囲の制限は書き込み系と同様に適用する。
 // 監査ログは書かない (github_get_capabilities と同じ扱いで、本文などの
 // 大きなデータもログへ残さない)。応答は、対象そのものであること
 // (番号・ID・SHA の一致) を確認してから整形して返し、確認できない
@@ -1165,7 +1192,7 @@ function readAuthorLogin(data) {
 
 async function toolGetIssue(env, args, props) {
   const { repo, number } = args || {};
-  requireAllowedRepo(env, repo);
+  await requireAllowedRepo(env, repo);
   requireNumber(number);
   const data = await githubRequest(env, "GET", `/repos/${repo}/issues/${number}`, undefined, "issue lookup");
   if (!data || typeof data !== "object" || data.number !== number || typeof data.id !== "number") {
@@ -1196,7 +1223,7 @@ async function toolGetIssue(env, args, props) {
 
 async function toolGetPullRequest(env, args, props) {
   const { repo, number } = args || {};
-  requireAllowedRepo(env, repo);
+  await requireAllowedRepo(env, repo);
   requireNumber(number);
   const data = await githubRequest(env, "GET", `/repos/${repo}/pulls/${number}`, undefined, "pull request lookup");
   if (!data || typeof data !== "object" || data.number !== number || typeof data.id !== "number") {
@@ -1236,7 +1263,7 @@ async function toolGetPullRequest(env, args, props) {
 
 async function toolListIssueComments(env, args, props) {
   const { repo, number } = args || {};
-  requireAllowedRepo(env, repo);
+  await requireAllowedRepo(env, repo);
   requireNumber(number);
   const limit = args && args.limit !== undefined ? args.limit : 30;
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
@@ -1284,7 +1311,7 @@ async function toolListIssueComments(env, args, props) {
 
 async function toolGetPullRequestChecks(env, args, props) {
   const { repo, number } = args || {};
-  requireAllowedRepo(env, repo);
+  await requireAllowedRepo(env, repo);
   requireNumber(number);
   const pr = await githubRequest(env, "GET", `/repos/${repo}/pulls/${number}`, undefined, "pull request lookup");
   if (!pr || typeof pr !== "object" || pr.number !== number || !pr.head || !isCommitOid(pr.head.sha)) {
@@ -1365,7 +1392,7 @@ async function gitBlobSha1Hex(bytes) {
 
 async function toolGetFileContents(env, args, props) {
   const { repo, path } = args || {};
-  requireAllowedRepo(env, repo);
+  await requireAllowedRepo(env, repo);
   requireRepoPath(path, "path");
   let ref = null;
   if (args && args.ref !== undefined) {
@@ -1457,7 +1484,7 @@ async function toolGetFileContents(env, args, props) {
 
 async function toolGetBranch(env, args, props) {
   const { repo, branch } = args || {};
-  requireAllowedRepo(env, repo);
+  await requireAllowedRepo(env, repo);
   requireBranchName(branch, "branch");
   const sha = await getRefShaOrNull(env, repo, branch);
   if (!sha) throw new Error(`branch not found: ${branch}`);
@@ -1503,7 +1530,7 @@ function readWorkflowRunSummary(data, what) {
 
 async function toolListWorkflowRuns(env, args, props) {
   const { repo } = args || {};
-  requireAllowedRepo(env, repo);
+  await requireAllowedRepo(env, repo);
   const limit = args && args.limit !== undefined ? args.limit : 30;
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
     throw new Error("limit must be an integer of 1..100");
@@ -1568,7 +1595,7 @@ function readWorkflowJob(data, runId, what) {
 
 async function toolGetWorkflowRun(env, args, props) {
   const { repo, run_id } = args || {};
-  requireAllowedRepo(env, repo);
+  await requireAllowedRepo(env, repo);
   requirePositiveId(run_id, "run_id");
   const data = await githubRequest(env, "GET", `/repos/${repo}/actions/runs/${run_id}`, undefined, "workflow run lookup");
   if (!data || typeof data !== "object" || data.id !== run_id) {
@@ -1701,7 +1728,7 @@ async function readJobLogTail(res) {
 
 async function toolGetWorkflowJobLog(env, args, props) {
   const { repo, job_id } = args || {};
-  requireAllowedRepo(env, repo);
+  await requireAllowedRepo(env, repo);
   requirePositiveId(job_id, "job_id");
   // ログ取得の前にジョブ自体を照会し、対象の同一性 (ID の一致) を確認する。
   const job = await githubRequest(env, "GET", `/repos/${repo}/actions/jobs/${job_id}`, undefined, "job lookup");
@@ -1760,20 +1787,18 @@ async function toolGetWorkflowJobLog(env, args, props) {
 
 // ---- 対応範囲の照会 (読み取り専用) ----
 // 経路選択の前に、対象リポジトリと操作へこの Worker が対応しているかを
-// 確認するためのツール。GitHub API は呼ばず、監査ログも書かない
-// (副作用なし)。返却値は env の allowlist と TOOLS からその場で導出し、
-// 対応範囲をここへ二重に書かない (正本は Worker 側の設定と実装)。
-function toolGetCapabilities(env) {
+// 確認する。インストール対象を毎回照会し、監査ログは書かない。
+async function toolGetCapabilities(env) {
   return {
     agent: env.AGENT_NAME || "dot",
-    allowed_repos: parseAllowlist(env),
+    allowed_repos: await installationRepos(env),
     tools: TOOLS.map((t) => t.name),
   };
 }
 
 const TOOLS = [{
   name: "github_post_comment",
-  description: "Post a comment to a GitHub issue or pull request as this agent's GitHub App bot. repo must be in the Worker's allowlist.",
+  description: "Post a comment to a GitHub issue or pull request as this agent's GitHub App bot. repo must be in the GitHub App installation.",
   inputSchema: {
     type: "object",
     properties: {
@@ -1786,7 +1811,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_update_issue_body",
-  description: "Update the title and/or body of a GitHub issue as this agent's GitHub App bot. repo must be in the Worker's allowlist. Precondition checks are mandatory: when body is given, expected_body_sha256 must be the lowercase SHA-256 hex of the current body; when title is given, expected_title_sha256 must be the lowercase SHA-256 hex of the current title. The update is refused when a hash does not match. If the current body carries the creation-time AI declaration footer, the new body must preserve that footer exactly; removing or altering it is refused. The target must be an issue (use github_update_pull_request_body for pull requests). The body cannot be set to an empty string; clearing the body is not supported.",
+  description: "Update the title and/or body of a GitHub issue as this agent's GitHub App bot. repo must be in the GitHub App installation. Precondition checks are mandatory: when body is given, expected_body_sha256 must be the lowercase SHA-256 hex of the current body; when title is given, expected_title_sha256 must be the lowercase SHA-256 hex of the current title. The update is refused when a hash does not match. If the current body carries the creation-time AI declaration footer, the new body must preserve that footer exactly; removing or altering it is refused. The target must be an issue (use github_update_pull_request_body for pull requests). The body cannot be set to an empty string; clearing the body is not supported.",
   inputSchema: {
     type: "object",
     properties: {
@@ -1802,7 +1827,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_update_pull_request_body",
-  description: "Update the title and/or body of a GitHub pull request as this agent's GitHub App bot. repo must be in the Worker's allowlist. Precondition checks are mandatory: when body is given, expected_body_sha256 must be the lowercase SHA-256 hex of the current body; when title is given, expected_title_sha256 must be the lowercase SHA-256 hex of the current title. The update is refused when a hash does not match. If the current body carries the creation-time AI declaration footer, the new body must preserve that footer exactly; removing or altering it is refused. The target must be a pull request (use github_update_issue_body for issues). The body cannot be set to an empty string; clearing the body is not supported.",
+  description: "Update the title and/or body of a GitHub pull request as this agent's GitHub App bot. repo must be in the GitHub App installation. Precondition checks are mandatory: when body is given, expected_body_sha256 must be the lowercase SHA-256 hex of the current body; when title is given, expected_title_sha256 must be the lowercase SHA-256 hex of the current title. The update is refused when a hash does not match. If the current body carries the creation-time AI declaration footer, the new body must preserve that footer exactly; removing or altering it is refused. The target must be a pull request (use github_update_issue_body for issues). The body cannot be set to an empty string; clearing the body is not supported.",
   inputSchema: {
     type: "object",
     properties: {
@@ -1818,7 +1843,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_set_pull_request_draft",
-  description: "Mark a GitHub pull request ready for review (draft: false) or convert it back to a draft (draft: true), as this agent's GitHub App bot. repo must be in the Worker's allowlist. If the pull request is already in the requested state, nothing is changed and the result reports changed: false. This tool never merges or enables auto-merge.",
+  description: "Mark a GitHub pull request ready for review (draft: false) or convert it back to a draft (draft: true), as this agent's GitHub App bot. repo must be in the GitHub App installation. If the pull request is already in the requested state, nothing is changed and the result reports changed: false. This tool never merges or enables auto-merge.",
   inputSchema: {
     type: "object",
     properties: {
@@ -1831,7 +1856,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_close_issue",
-  description: "Close a GitHub issue as this agent's GitHub App bot. repo must be in the Worker's allowlist. state_reason is completed (default) or not_planned. If the issue is already closed, nothing is changed and the result reports changed: false. Pull requests cannot be closed with this tool.",
+  description: "Close a GitHub issue as this agent's GitHub App bot. repo must be in the GitHub App installation. state_reason is completed (default) or not_planned. If the issue is already closed, nothing is changed and the result reports changed: false. Pull requests cannot be closed with this tool.",
   inputSchema: {
     type: "object",
     properties: {
@@ -1844,7 +1869,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_update_comment",
-  description: "Edit the body of a GitHub issue or pull request comment (issue comments only; review comments and review bodies are not supported) as this agent's GitHub App bot. Only comments posted by this agent's own bot can be edited; comments posted by anyone else are refused. repo must be in the Worker's allowlist. expected_body_sha256 (the lowercase SHA-256 hex of the current comment body) is required, and the update is refused when it does not match.",
+  description: "Edit the body of a GitHub issue or pull request comment (issue comments only; review comments and review bodies are not supported) as this agent's GitHub App bot. Only comments posted by this agent's own bot can be edited; comments posted by anyone else are refused. repo must be in the GitHub App installation. expected_body_sha256 (the lowercase SHA-256 hex of the current comment body) is required, and the update is refused when it does not match.",
   inputSchema: {
     type: "object",
     properties: {
@@ -1858,7 +1883,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_close_pull_request",
-  description: "Close a GitHub pull request without merging it, as this agent's GitHub App bot. repo must be in the Worker's allowlist. If the pull request is already closed, nothing is changed and the result reports changed: false. This tool never merges or enables auto-merge.",
+  description: "Close a GitHub pull request without merging it, as this agent's GitHub App bot. repo must be in the GitHub App installation. If the pull request is already closed, nothing is changed and the result reports changed: false. This tool never merges or enables auto-merge.",
   inputSchema: {
     type: "object",
     properties: {
@@ -1870,7 +1895,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_delete_branch",
-  description: "Delete a branch as this agent's GitHub App bot. repo must be in the Worker's allowlist. expected_oid (the branch's current head commit OID, 40 hex chars) is required. The deletion runs as a conditional update pinned to expected_oid, so if the branch's head has moved it is refused rather than deleting the moved head. The repository's default branch cannot be deleted. A branch that an open pull request uses as its head or base also cannot be deleted: deleting a head branch closes that pull request, and deleting a base branch affects the pull requests targeting it, so the tool checks for open pull requests using the branch and refuses when any exist. That check only lists pull requests in that repository: a pull request opened against a different repository that uses this branch as its head (possible in a fork network) is not detected, so a repository with fork relationships must not be added to the allowlist until the check covers that case. After deleting, the tool re-reads the ref and succeeds only when it is verifiably gone.",
+  description: "Delete a branch as this agent's GitHub App bot. repo must be in the GitHub App installation. expected_oid (the branch's current head commit OID, 40 hex chars) is required. The deletion runs as a conditional update pinned to expected_oid, so if the branch's head has moved it is refused rather than deleting the moved head. The repository's default branch cannot be deleted. A branch that an open pull request uses as its head or base also cannot be deleted: deleting a head branch closes that pull request, and deleting a base branch affects the pull requests targeting it, so the tool checks for open pull requests using the branch and refuses when any exist. That check only lists pull requests in that repository: a pull request opened against a different repository that uses this branch as its head (possible in a fork network) is not detected, so deletion is refused for fork networks or unknown fork metadata. After deleting, the tool re-reads the ref and succeeds only when it is verifiably gone.",
   inputSchema: {
     type: "object",
     properties: {
@@ -1883,7 +1908,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_add_labels",
-  description: "Add labels to a GitHub issue or pull request as this agent's GitHub App bot. repo must be in the Worker's allowlist. Every label name is checked against the repository's labels before anything is written: a name that does not exist in the repository is refused and is never created implicitly (the GitHub add-labels API itself may auto-create unknown names, so this tool does not rely on it to refuse). Labels already attached are idempotent: if every requested label is already attached, nothing changes and the result reports changed: false. The result includes the target's current label names.",
+  description: "Add labels to a GitHub issue or pull request as this agent's GitHub App bot. repo must be in the GitHub App installation. Every label name is checked against the repository's labels before anything is written: a name that does not exist in the repository is refused and is never created implicitly (the GitHub add-labels API itself may auto-create unknown names, so this tool does not rely on it to refuse). Labels already attached are idempotent: if every requested label is already attached, nothing changes and the result reports changed: false. The result includes the target's current label names.",
   inputSchema: {
     type: "object",
     properties: {
@@ -1896,7 +1921,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_remove_label",
-  description: "Remove one label from a GitHub issue or pull request as this agent's GitHub App bot. repo must be in the Worker's allowlist. If the label is not attached to the target, nothing changes and the result reports changed: false. The result includes the target's remaining label names.",
+  description: "Remove one label from a GitHub issue or pull request as this agent's GitHub App bot. repo must be in the GitHub App installation. If the label is not attached to the target, nothing changes and the result reports changed: false. The result includes the target's remaining label names.",
   inputSchema: {
     type: "object",
     properties: {
@@ -1909,7 +1934,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_create_label",
-  description: "Create a label in a GitHub repository as this agent's GitHub App bot. repo must be in the Worker's allowlist. color is a 6-digit hex string (a leading # is accepted and stripped). If a label with the same name already exists with the same color and description, nothing changes and the result reports created: false; if it exists with different attributes, the call is refused instead of overwriting it.",
+  description: "Create a label in a GitHub repository as this agent's GitHub App bot. repo must be in the GitHub App installation. color is a 6-digit hex string (a leading # is accepted and stripped). If a label with the same name already exists with the same color and description, nothing changes and the result reports created: false; if it exists with different attributes, the call is refused instead of overwriting it.",
   inputSchema: {
     type: "object",
     properties: {
@@ -1923,7 +1948,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_change_pull_request_base",
-  description: "Change the base branch of an open GitHub pull request (for retargeting a stacked pull request) as this agent's GitHub App bot. repo must be in the Worker's allowlist. expected_base (the pull request's current base branch) is required, and the change is refused when the current base does not match it, so a pull request whose base moved since it was read is never retargeted blindly. The new base branch must already exist in the repository, and the pull request's own head branch cannot be used as the new base. If the pull request already targets the new base, nothing changes and the result reports changed: false. Changing the base changes what the pull request is compared against, so its diff and mergeable state may change; the result includes the new base and the head branch.",
+  description: "Change the base branch of an open GitHub pull request (for retargeting a stacked pull request) as this agent's GitHub App bot. repo must be in the GitHub App installation. expected_base (the pull request's current base branch) is required, and the change is refused when the current base does not match it, so a pull request whose base moved since it was read is never retargeted blindly. The new base branch must already exist in the repository, and the pull request's own head branch cannot be used as the new base. If the pull request already targets the new base, nothing changes and the result reports changed: false. Changing the base changes what the pull request is compared against, so its diff and mergeable state may change; the result includes the new base and the head branch.",
   inputSchema: {
     type: "object",
     properties: {
@@ -1937,7 +1962,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_merge_branch",
-  description: "Merge one branch (head) into another branch (base) as this agent's GitHub App bot, for bringing upstream progress into a stacked pull request branch. repo must be in the Worker's allowlist. The repository's default branch cannot be the merge target, and base and head must be different branches that both already exist. expected_base_oid (the base branch's current head commit OID) is required, and the merge is refused when the current base head does not match it. If the head branch is already merged into the base (an ancestor of it), nothing changes and the result reports changed: false. A merge conflict (409) is returned as a conflict and is never resolved automatically. The source is pinned to the head OID the tool read: the comparison uses that OID and the merge API is called with that OID as its head, so commits added to the source branch after the read are not merged. The base check is not atomic: the merge API does not accept an expected base OID, so if the base branch moves after the check, the merge is applied to the moved base head; the check only refuses a base that had already moved when it was read.",
+  description: "Merge one branch (head) into another branch (base) as this agent's GitHub App bot, for bringing upstream progress into a stacked pull request branch. repo must be in the GitHub App installation. The repository's default branch cannot be the merge target, and base and head must be different branches that both already exist. expected_base_oid (the base branch's current head commit OID) is required, and the merge is refused when the current base head does not match it. If the head branch is already merged into the base (an ancestor of it), nothing changes and the result reports changed: false. A merge conflict (409) is returned as a conflict and is never resolved automatically. The source is pinned to the head OID the tool read: the comparison uses that OID and the merge API is called with that OID as its head, so commits added to the source branch after the read are not merged. The base check is not atomic: the merge API does not accept an expected base OID, so if the base branch moves after the check, the merge is applied to the moved base head; the check only refuses a base that had already moved when it was read.",
   inputSchema: {
     type: "object",
     properties: {
@@ -1951,7 +1976,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_force_update_branch",
-  description: "Force-update a branch's head to a commit that already exists in the repository, as this agent's GitHub App bot. Intended use: repointing a pull request branch at its rebased commits (the replacement commits must already exist in the repository; this tool only moves the branch head and creates no commits). This rewrites the branch's history: commits that were reachable only from the previous head may become unreachable, and the move may not be undoable. repo must be in the Worker's allowlist. The repository's default branch cannot be force-updated. expected_oid (the branch's current head commit OID) is required, and the update is refused when the current head does not match it; the update itself also runs as a conditional update pinned to expected_oid, so a head that moved after the check is refused rather than overwritten. new_oid must name a commit that already exists in the repository; a target that cannot be confirmed stops the call before any write. If the branch already points at new_oid, nothing changes and the result reports changed: false. After updating, the tool re-reads the ref and succeeds only when the head verifiably matches new_oid.",
+  description: "Force-update a branch's head to a commit that already exists in the repository, as this agent's GitHub App bot. Intended use: repointing a pull request branch at its rebased commits (the replacement commits must already exist in the repository; this tool only moves the branch head and creates no commits). This rewrites the branch's history: commits that were reachable only from the previous head may become unreachable, and the move may not be undoable. repo must be in the GitHub App installation. The repository's default branch cannot be force-updated. expected_oid (the branch's current head commit OID) is required, and the update is refused when the current head does not match it; the update itself also runs as a conditional update pinned to expected_oid, so a head that moved after the check is refused rather than overwritten. new_oid must name a commit that already exists in the repository; a target that cannot be confirmed stops the call before any write. If the branch already points at new_oid, nothing changes and the result reports changed: false. After updating, the tool re-reads the ref and succeeds only when the head verifiably matches new_oid.",
   inputSchema: {
     type: "object",
     properties: {
@@ -1965,7 +1990,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_get_issue",
-  description: "Read a GitHub issue: state, title, body, labels, assignees, author, and timestamps, as this agent's GitHub App bot. Read-only (GET only, no audit log). repo must be in the Worker's allowlist. The result includes body_sha256 (the lowercase SHA-256 hex of the body), which the body update tools require as their precondition. If the number belongs to a pull request, the call is refused; use github_get_pull_request instead.",
+  description: "Read a GitHub issue: state, title, body, labels, assignees, author, and timestamps, as this agent's GitHub App bot. Read-only (GET only, no audit log). repo must be in the GitHub App installation. The result includes body_sha256 (the lowercase SHA-256 hex of the body), which the body update tools require as their precondition. If the number belongs to a pull request, the call is refused; use github_get_pull_request instead.",
   inputSchema: {
     type: "object",
     properties: {
@@ -1976,7 +2001,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_get_pull_request",
-  description: "Read a GitHub pull request: state, title, body, draft flag, head and base branches with their head OIDs, mergeable state, labels, assignees, author, and timestamps, as this agent's GitHub App bot. Read-only (GET only, no audit log). repo must be in the Worker's allowlist. The result includes body_sha256 (the lowercase SHA-256 hex of the body), which the body update tools require as their precondition. mergeable may be null while GitHub is still computing it.",
+  description: "Read a GitHub pull request: state, title, body, draft flag, head and base branches with their head OIDs, mergeable state, labels, assignees, author, and timestamps, as this agent's GitHub App bot. Read-only (GET only, no audit log). repo must be in the GitHub App installation. The result includes body_sha256 (the lowercase SHA-256 hex of the body), which the body update tools require as their precondition. mergeable may be null while GitHub is still computing it.",
   inputSchema: {
     type: "object",
     properties: {
@@ -1987,7 +2012,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_list_issue_comments",
-  description: "List the most recent comments on a GitHub issue or pull request (the issue comments endpoint covers both), as this agent's GitHub App bot. Read-only (GET only, no audit log). repo must be in the Worker's allowlist. The comments endpoint always returns comments oldest first, so the Worker pages through all of them and keeps the most recent ones: limit (1..100, default 30) caps how many of the most recent comments are returned, in chronological order (oldest first). The result reports total_count and sets truncated: true when older comments were omitted. A comment body longer than 4000 chars is truncated and marked with body_truncated: true.",
+  description: "List the most recent comments on a GitHub issue or pull request (the issue comments endpoint covers both), as this agent's GitHub App bot. Read-only (GET only, no audit log). repo must be in the GitHub App installation. The comments endpoint always returns comments oldest first, so the Worker pages through all of them and keeps the most recent ones: limit (1..100, default 30) caps how many of the most recent comments are returned, in chronological order (oldest first). The result reports total_count and sets truncated: true when older comments were omitted. A comment body longer than 4000 chars is truncated and marked with body_truncated: true.",
   inputSchema: {
     type: "object",
     properties: {
@@ -1999,7 +2024,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_get_pull_request_checks",
-  description: "Summarize the checks for a GitHub pull request's head commit, as this agent's GitHub App bot: the check runs (name, status, conclusion) and the combined commit status with its individual statuses (context, state). Read-only (GET only, no audit log). repo must be in the Worker's allowlist. This is a summary only and never returns log text; use github_list_workflow_runs, github_get_workflow_run and github_get_workflow_job_log for workflow runs, jobs and job logs. Reading the summary itself uses the Checks and Commit statuses endpoints; whether the App token can read them without additional Checks / Commit statuses permissions has not been established (these endpoints can be read without authentication on public repositories), so it will be confirmed by measuring the deployed Worker after deployment and this description updated to match the result; if the App's permissions are insufficient, calls fail with a permission error. At most 100 check runs are returned: if the head commit has more, the result reports check_runs_total_count and sets check_runs_truncated: true instead of silently omitting the rest. The same applies to the combined status's individual statuses: at most 100 are returned, with statuses_total_count and statuses_truncated: true reporting any omission. The combined state aggregates legacy commit statuses only; it does not cover check runs.",
+  description: "Summarize the checks for a GitHub pull request's head commit, as this agent's GitHub App bot: the check runs (name, status, conclusion) and the combined commit status with its individual statuses (context, state). Read-only (GET only, no audit log). repo must be in the GitHub App installation. This is a summary only and never returns log text; use github_list_workflow_runs, github_get_workflow_run and github_get_workflow_job_log for workflow runs, jobs and job logs. Reading the summary itself uses the Checks and Commit statuses endpoints; whether the App token can read them without additional Checks / Commit statuses permissions has not been established (these endpoints can be read without authentication on public repositories), so it will be confirmed by measuring the deployed Worker after deployment and this description updated to match the result; if the App's permissions are insufficient, calls fail with a permission error. At most 100 check runs are returned: if the head commit has more, the result reports check_runs_total_count and sets check_runs_truncated: true instead of silently omitting the rest. The same applies to the combined status's individual statuses: at most 100 are returned, with statuses_total_count and statuses_truncated: true reporting any omission. The combined state aggregates legacy commit statuses only; it does not cover check runs.",
   inputSchema: {
     type: "object",
     properties: {
@@ -2010,7 +2035,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_get_file_contents",
-  description: "Read a file in a GitHub repository, as this agent's GitHub App bot. Read-only (GET only, no audit log). repo must be in the Worker's allowlist. ref (branch, tag, or commit OID) is optional and defaults to the repository's default branch. Files larger than 262144 bytes (256 KiB) are reported with their size and sha but no content. Binary files (detected by a NUL byte) are reported as binary with no content. A directory path returns its entry list instead of content (at most 1000 entries; entries_truncated: true is reported when the list reaches 1000 and may be incomplete); symlinks and submodules return their target metadata. If the requested path itself resolves through a symlink, the contents API may return the target's content under the target's path (the result then reports resolved_path and omits the content), or under the requested path itself with the symlink's own blob sha; the Worker therefore also computes the Git blob SHA-1 of the returned bytes and omits the content when it does not match the response sha, instead of presenting the target's content as the requested path's content. Content that is not valid UTF-8 is omitted with a reason instead of being decoded with replacement characters, and a leading BOM is preserved.",
+  description: "Read a file in a GitHub repository, as this agent's GitHub App bot. Read-only (GET only, no audit log). repo must be in the GitHub App installation. ref (branch, tag, or commit OID) is optional and defaults to the repository's default branch. Files larger than 262144 bytes (256 KiB) are reported with their size and sha but no content. Binary files (detected by a NUL byte) are reported as binary with no content. A directory path returns its entry list instead of content (at most 1000 entries; entries_truncated: true is reported when the list reaches 1000 and may be incomplete); symlinks and submodules return their target metadata. If the requested path itself resolves through a symlink, the contents API may return the target's content under the target's path (the result then reports resolved_path and omits the content), or under the requested path itself with the symlink's own blob sha; the Worker therefore also computes the Git blob SHA-1 of the returned bytes and omits the content when it does not match the response sha, instead of presenting the target's content as the requested path's content. Content that is not valid UTF-8 is omitted with a reason instead of being decoded with replacement characters, and a leading BOM is preserved.",
   inputSchema: {
     type: "object",
     properties: {
@@ -2022,7 +2047,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_get_branch",
-  description: "Read a branch's current head commit OID in a GitHub repository, as this agent's GitHub App bot. Read-only (GET only, no audit log). repo must be in the Worker's allowlist. Use it to obtain the expected_oid / expected_base_oid values that the branch tools require as preconditions.",
+  description: "Read a branch's current head commit OID in a GitHub repository, as this agent's GitHub App bot. Read-only (GET only, no audit log). repo must be in the GitHub App installation. Use it to obtain the expected_oid / expected_base_oid values that the branch tools require as preconditions.",
   inputSchema: {
     type: "object",
     properties: {
@@ -2033,7 +2058,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_list_workflow_runs",
-  description: "List recent GitHub Actions workflow runs in a repository, as this agent's GitHub App bot: each run's id, workflow name, status, conclusion, head branch and SHA, event, and timestamps, newest first. Read-only (GET only, no audit log). repo must be in the Worker's allowlist. Reading runs uses the Actions permission on the GitHub App (read-only is enough); if the App's permissions are insufficient, calls fail with a permission error. Optional filters: branch (exact branch name) and status (a run status or conclusion such as completed, in_progress, success or failure). limit (1..100, default 30) caps how many of the most recent runs are returned; the result reports total_count and sets truncated: true when older runs were omitted.",
+  description: "List recent GitHub Actions workflow runs in a repository, as this agent's GitHub App bot: each run's id, workflow name, status, conclusion, head branch and SHA, event, and timestamps, newest first. Read-only (GET only, no audit log). repo must be in the GitHub App installation. Reading runs uses the Actions permission on the GitHub App (read-only is enough); if the App's permissions are insufficient, calls fail with a permission error. Optional filters: branch (exact branch name) and status (a run status or conclusion such as completed, in_progress, success or failure). limit (1..100, default 30) caps how many of the most recent runs are returned; the result reports total_count and sets truncated: true when older runs were omitted.",
   inputSchema: {
     type: "object",
     properties: {
@@ -2046,7 +2071,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_get_workflow_run",
-  description: "Read one GitHub Actions workflow run and its jobs, as this agent's GitHub App bot: the run's status, conclusion, head branch and SHA, event, and timestamps, plus each job's id, name, status, conclusion, timestamps, and its steps (number, name, status, conclusion). Read-only (GET only, no audit log). repo must be in the Worker's allowlist. Reading runs uses the Actions permission on the GitHub App (read-only is enough); if the App's permissions are insufficient, calls fail with a permission error. At most 100 jobs are returned: if the run has more, the result reports jobs_total_count and sets jobs_truncated: true instead of silently omitting the rest. Use github_get_workflow_job_log with a job id from this result to read a job's log.",
+  description: "Read one GitHub Actions workflow run and its jobs, as this agent's GitHub App bot: the run's status, conclusion, head branch and SHA, event, and timestamps, plus each job's id, name, status, conclusion, timestamps, and its steps (number, name, status, conclusion). Read-only (GET only, no audit log). repo must be in the GitHub App installation. Reading runs uses the Actions permission on the GitHub App (read-only is enough); if the App's permissions are insufficient, calls fail with a permission error. At most 100 jobs are returned: if the run has more, the result reports jobs_total_count and sets jobs_truncated: true instead of silently omitting the rest. Use github_get_workflow_job_log with a job id from this result to read a job's log.",
   inputSchema: {
     type: "object",
     properties: {
@@ -2057,7 +2082,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_get_workflow_job_log",
-  description: "Read the log text of one GitHub Actions workflow job, as this agent's GitHub App bot. Read-only (GET only, including following the log download redirect; no audit log). repo must be in the Worker's allowlist. Reading logs uses the Actions permission on the GitHub App (read-only is enough); if the App's permissions are insufficient, calls fail with a permission error. The GitHub API answers with a redirect to a signed download URL: the Worker follows it manually and never sends the App credential to the download host. The log is capped at 262144 bytes (256 KiB): a longer log returns its tail (the end of the log, where CI failures usually appear), cut at a line boundary, with total_bytes and log_truncated: true reporting the omission. The log body is read as a stream and only the returned tail window is kept in memory, so a large log does not exhaust the Worker's memory. A log that looks binary (contains a NUL byte) or is not valid UTF-8 is reported with a reason and no content; both checks cover the whole log, including bytes before the returned tail. Log text can contain sensitive content: GitHub masks registered secrets, but credentials or internal details that a workflow printed can still remain in the log, so do not paste returned log text verbatim into public places.",
+  description: "Read the log text of one GitHub Actions workflow job, as this agent's GitHub App bot. Read-only (GET only, including following the log download redirect; no audit log). repo must be in the GitHub App installation. Reading logs uses the Actions permission on the GitHub App (read-only is enough); if the App's permissions are insufficient, calls fail with a permission error. The GitHub API answers with a redirect to a signed download URL: the Worker follows it manually and never sends the App credential to the download host. The log is capped at 262144 bytes (256 KiB): a longer log returns its tail (the end of the log, where CI failures usually appear), cut at a line boundary, with total_bytes and log_truncated: true reporting the omission. The log body is read as a stream and only the returned tail window is kept in memory, so a large log does not exhaust the Worker's memory. A log that looks binary (contains a NUL byte) or is not valid UTF-8 is reported with a reason and no content; both checks cover the whole log, including bytes before the returned tail. Log text can contain sensitive content: GitHub masks registered secrets, but credentials or internal details that a workflow printed can still remain in the log, so do not paste returned log text verbatim into public places.",
   inputSchema: {
     type: "object",
     properties: {
@@ -2068,7 +2093,7 @@ const TOOLS = [{
   },
 }, {
   name: "github_get_capabilities",
-  description: "Report what this Worker supports: the agent name, the repositories in the Worker's allowlist, and the names of the tools it exposes. Read-only: takes no arguments, calls no GitHub API, and writes nothing (no audit log). Use it before choosing a route to check that the target repository and operation are supported by this Worker.",
+  description: "Report what this Worker supports: the agent name, the repositories in the GitHub App installation, and the names of the tools it exposes. Read-only: takes no arguments, queries the installation, and writes nothing (no audit log). Use it before choosing a route to check that the target repository and operation are supported by this Worker.",
   inputSchema: {
     type: "object",
     properties: {},
@@ -2117,7 +2142,7 @@ async function handleMcp(env, req, props) {
       else if (name === "github_list_workflow_runs") out = await toolListWorkflowRuns(env, args, props);
       else if (name === "github_get_workflow_run") out = await toolGetWorkflowRun(env, args, props);
       else if (name === "github_get_workflow_job_log") out = await toolGetWorkflowJobLog(env, args, props);
-      else if (name === "github_get_capabilities") out = toolGetCapabilities(env);
+      else if (name === "github_get_capabilities") out = await toolGetCapabilities(env);
       else throw new Error(`unknown tool: ${name}`);
       return jsonRpcResult(msg.id, { content: [{ type: "text", text: JSON.stringify(out) }] });
     } catch (e) {
@@ -2166,7 +2191,7 @@ function consentPageHtml(details, handle) {
 <title>Authorize ${escapeHtml(details.clientName)}</title>
 <h1>Allow ${escapeHtml(details.clientName)} to act on GitHub as the dot agent?</h1>
 ${origin}
-<p>With this authorization, the app can, in allowlisted repositories only and under the dot agent identity: post comments on issues and pull requests, edit comments it posted itself, update issue and pull request titles and bodies, mark pull requests ready for review or convert them back to drafts, close issues, close pull requests without merging them, delete branches (only after confirming the branch's current head), add and remove labels on issues and pull requests, create repository labels (an existing label is never overwritten), change the base branch of pull requests (only when the current base matches the expected base given by the caller), merge one branch into another branch (never into the repository's default branch, and only when the target branch's current head matches the expected head OID given by the caller), and force-update a branch's head to a commit that already exists in the repository (never the repository's default branch, and only when the branch's current head matches the expected head OID given by the caller; this rewrites the branch's history and the previous head may become unreachable). The app can also read, in those repositories only: issues, pull requests, their comments, check results for a pull request's head commit, file contents, branch heads, GitHub Actions workflow runs and their jobs, and workflow job logs. Reading is read-only — it changes nothing on GitHub — and adding these read operations does not widen what the app can write.</p>
+<p>With this authorization, the app can, only in repositories selected for this GitHub App installation and under the dot agent identity: post comments on issues and pull requests, edit comments it posted itself, update issue and pull request titles and bodies, mark pull requests ready for review or convert them back to drafts, close issues, close pull requests without merging them, delete branches (only after confirming the branch's current head), add and remove labels on issues and pull requests, create repository labels (an existing label is never overwritten), change the base branch of pull requests (only when the current base matches the expected base given by the caller), merge one branch into another branch (never into the repository's default branch, and only when the target branch's current head matches the expected head OID given by the caller), and force-update a branch's head to a commit that already exists in the repository (never the repository's default branch, and only when the branch's current head matches the expected head OID given by the caller; this rewrites the branch's history and the previous head may become unreachable). The app can also read, in those repositories only: issues, pull requests, their comments, check results for a pull request's head commit, file contents, branch heads, GitHub Actions workflow runs and their jobs, and workflow job logs. Reading is read-only — it changes nothing on GitHub — and adding these read operations does not widen what the app can write.</p>
 <p>Access will be sent to <strong>${escapeHtml(details.redirectHost)}</strong>.</p>
 ${loopback}
 <p>You will be redirected to GitHub to sign in. Only allowlisted GitHub accounts can complete this authorization.</p>

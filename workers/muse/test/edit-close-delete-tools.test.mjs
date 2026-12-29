@@ -22,7 +22,6 @@ const sha256 = (s) => createHash("sha256").update(s, "utf8").digest("hex");
 // ---- テスト用 env と fetch スタブ (対象の状態を保持する) ----
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const env = {
-  ALLOWED_REPOS: "the9ball/.dotfiles,the9ball/github-poster-mcp",
   GITHUB_APP_ID: "6405395",
   GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
   GITHUB_INSTALLATION_ID: "12345",
@@ -59,7 +58,13 @@ let refNameOverride = null;
 function jsonResponse(status, obj) {
   return { ok: status >= 200 && status < 300, status, json: async () => obj, text: async () => JSON.stringify(obj) };
 }
+let forkInfo = { fork: false, forks_count: 0, network_count: 0 };
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   const method = opts.method || "GET";
   calls.push({ url, opts, method });
   if (url.includes("/access_tokens")) {
@@ -111,7 +116,7 @@ globalThis.fetch = async (url, opts = {}) => {
     }
   }
   if (url === "https://api.github.com/repos/the9ball/.dotfiles" && method === "GET") {
-    return jsonResponse(200, { default_branch: "main", node_id: "REPO_NODE_ID" });
+    return jsonResponse(200, { default_branch: "main", ...forkInfo, node_id: "REPO_NODE_ID" });
   }
   if (url === "https://api.github.com/graphql" && method === "POST") {
     const payload = JSON.parse(opts.body);
@@ -211,13 +216,13 @@ await assert.rejects(
   /expected_body_sha256/
 );
 assert.equal(patchCalls().length, 0);
-// allowlist 外は拒否
+// installation 外は拒否
 await assert.rejects(
   () => toolUpdateComment(env, {
     repo: "the9ball/sandbox", comment_id: 5001, body: "x",
     expected_body_sha256: sha256("edited comment"),
   }),
-  /allowlist/
+  /installation/
 );
 console.log("update comment precondition PASS");
 
@@ -311,9 +316,19 @@ await assert.rejects(
 pullPatchOverride = null;
 await assert.rejects(
   () => toolClosePullRequest(env, { repo: "the9ball/sandbox", number: 9 }),
-  /allowlist/
+  /installation/
 );
 console.log("close pull request response verification PASS");
+
+const originalInfo = forkInfo;
+for (forkInfo of [{}, { ...originalInfo, fork: true }, { ...originalInfo, forks_count: 1 },
+                    { ...originalInfo, network_count: 1 }]) {
+  await assert.rejects(toolDeleteBranch(env, {
+    repo: "the9ball/.dotfiles", branch: "feature-x", expected_oid: SHA_A,
+  }), /fork network/);
+  assert.ok("feature-x" in store.branches);
+}
+forkInfo = originalInfo;
 
 // ---- ブランチ削除: 正常系 (GraphQL の条件付き更新で削除する) ----
 calls.length = 0;
@@ -384,7 +399,7 @@ await assert.rejects(
   () => toolDeleteBranch(env, {
     repo: "the9ball/sandbox", branch: "feature-y", expected_oid: SHA_A,
   }),
-  /allowlist/
+  /installation/
 );
 assert.equal(deleteCalls().length, 0);
 console.log("delete branch guards PASS");

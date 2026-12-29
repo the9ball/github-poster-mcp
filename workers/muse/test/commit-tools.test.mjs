@@ -15,7 +15,6 @@ const { toolCreateCommit, toolCreateBranch, commitMessageParts, requireCommitDec
 // ---- テスト用 env と fetch スタブ ----
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const env = {
-  ALLOWED_REPOS: "the9ball/.dotfiles,the9ball/github-poster-mcp",
   GITHUB_APP_ID: "6405395",
   GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
   GITHUB_INSTALLATION_ID: "12345",
@@ -29,6 +28,11 @@ function jsonResponse(status, obj) {
   return { ok: status >= 200 && status < 300, status, json: async () => obj, text: async () => JSON.stringify(obj) };
 }
 const defaultFetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   calls.push({ url, opts });
   const method = opts.method || "GET";
   if (url.includes("/access_tokens")) {
@@ -179,7 +183,7 @@ console.log("create commit PASS");
 
 // ---- コミット作成: 拒否系 (GraphQL へは投げない) ----
 calls.length = 0;
-await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, repo: "the9ball/sandbox" }), /allowlist/);
+await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, repo: "the9ball/sandbox" }), /installation/);
 await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, expected_head_oid: undefined }), /expected_head_oid/);
 await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, expected_head_oid: "abc123" }), /expected_head_oid/);
 await assert.rejects(() => toolCreateCommit(env, { ...COMMIT_ARGS, expected_head_oid: "z".repeat(40) }), /expected_head_oid/);
@@ -200,17 +204,32 @@ console.log("create commit rejection PASS");
 
 // ---- コミット作成: 結果不明な失敗の文言 ----
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   if (url === "https://api.github.com/graphql") throw new Error("network error");
   return defaultFetch(url, opts);
 };
 await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS), /may already have been created, so check before retrying/);
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   if (url === "https://api.github.com/graphql") return jsonResponse(502, { message: "Bad Gateway" });
   return defaultFetch(url, opts);
 };
 await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS), /check before retrying/);
 // GraphQL の errors は確定した拒否なので、結果不明の文言は付けない
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   if (url === "https://api.github.com/graphql") return jsonResponse(200, { errors: [{ message: "Branch has moved" }] });
   return defaultFetch(url, opts);
 };
@@ -218,6 +237,11 @@ await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS),
   (e) => { assert.ok(e.message.includes("Branch has moved")); assert.ok(!e.message.includes("check before retrying")); return true; });
 // data が null で errors がある場合は、作成されたかどうか判断できない (結果不明)
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   if (url === "https://api.github.com/graphql") return jsonResponse(200, { data: null, errors: [{ message: "Something went wrong" }] });
   return defaultFetch(url, opts);
 };
@@ -227,6 +251,11 @@ await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS), /outcome is unkno
 // 証明できない。理由 (errors) は残したうえで結果不明として扱い、再試行
 // 前確認の文言を維持する
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   if (url === "https://api.github.com/graphql") return jsonResponse(200, { data: { createCommitOnBranch: null }, errors: [{ message: "timed out" }] });
   return defaultFetch(url, opts);
 };
@@ -234,6 +263,11 @@ await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS),
   (e) => { assert.ok(e.message.includes("timed out"), "the GraphQL error reason is preserved"); assert.ok(e.message.includes("check before retrying"), "a generic execution error keeps the unknown-outcome caution"); return true; });
 // 型付きの実行時エラー (INTERNAL 等) も同様に結果不明として扱う
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   if (url === "https://api.github.com/graphql") return jsonResponse(200, { data: { createCommitOnBranch: null }, errors: [{ message: "Internal error", type: "INTERNAL" }] });
   return defaultFetch(url, opts);
 };
@@ -241,6 +275,11 @@ await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS),
   (e) => { assert.ok(e.message.includes("Internal error"), "the GraphQL error reason is preserved"); assert.ok(e.message.includes("check before retrying")); return true; });
 // STALE_DATA と他のエラーが混ざる場合は証明できないため結果不明に倒す
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   if (url === "https://api.github.com/graphql") {
     return jsonResponse(200, {
       data: { createCommitOnBranch: null },
@@ -258,6 +297,11 @@ await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS),
 // された確定した失敗として扱う。理由がエラーに残り、結果不明の文言は
 // 付けない
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   if (url === "https://api.github.com/graphql") {
     return jsonResponse(200, {
       data: { createCommitOnBranch: null },
@@ -270,12 +314,22 @@ await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS),
   (e) => { assert.ok(e.message.includes("not the expected head"), "the STALE_DATA reason is preserved"); assert.ok(!e.message.includes("check before retrying")); return true; });
 // data の欠落した応答も結果不明
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   if (url === "https://api.github.com/graphql") return jsonResponse(200, {});
   return defaultFetch(url, opts);
 };
 await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS), /outcome is unknown.*check before retrying/);
 // commit が返っていても、OID の形式が不正なら成功扱いにせず結果不明とする
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   if (url === "https://api.github.com/graphql") {
     return jsonResponse(200, { data: { createCommitOnBranch: { commit: { oid: "not-a-valid-oid", url: "https://example.invalid" }, ref: { name: "feat-x" } } } });
   }
@@ -284,6 +338,11 @@ globalThis.fetch = async (url, opts = {}) => {
 await assert.rejects(() => toolCreateCommit(env, COMMIT_ARGS), /outcome is unknown.*check before retrying/);
 // data と errors が同時でも、commit が返っていれば作成は成立している
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   if (url === "https://api.github.com/graphql") {
     return jsonResponse(200, {
       data: { createCommitOnBranch: { commit: { oid: NEW_OID, url: "https://example.invalid/commit" }, ref: { name: "feat-x" } } },
@@ -326,7 +385,7 @@ console.log("branch name URL encoding PASS");
 
 // ---- ブランチ作成: 拒否系 (refs 作成へは投げない) ----
 calls.length = 0;
-await assert.rejects(() => toolCreateBranch(env, { repo: "the9ball/sandbox", branch: "x", from_ref: "main", task_id: "T" }), /allowlist/);
+await assert.rejects(() => toolCreateBranch(env, { repo: "the9ball/sandbox", branch: "x", from_ref: "main", task_id: "T" }), /installation/);
 await assert.rejects(() => toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "exists", from_ref: "main", task_id: "T" }), /already exists/);
 await assert.rejects(() => toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "main", from_ref: HEAD, task_id: "T" }), /must not be the default branch/);
 await assert.rejects(() => toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "x", from_ref: "no-such-branch", task_id: "T" }), /from_ref branch not found/);
@@ -352,6 +411,11 @@ console.log("branch dot-segment rejection PASS");
 // 201 でも応答に SHA が無い (201 {}) 場合や、ref / SHA が要求と違う場合は、
 // 要求した SHA で補って成功にせず、結果不明として扱う。
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   if ((opts.method || "GET") === "POST" && url.endsWith("/git/refs")) return jsonResponse(201, {});
   return defaultFetch(url, opts);
 };
@@ -359,6 +423,11 @@ await assert.rejects(
   () => toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "unknown-branch", from_ref: HEAD, task_id: "T" }),
   /outcome is unknown.*check before retrying/);
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   if ((opts.method || "GET") === "POST" && url.endsWith("/git/refs")) {
     const payload = JSON.parse(opts.body);
     return jsonResponse(201, { ref: payload.ref, object: { sha: NEW_OID } });
@@ -369,6 +438,11 @@ await assert.rejects(
   () => toolCreateBranch(env, { repo: "the9ball/.dotfiles", branch: "mismatch-branch", from_ref: HEAD, task_id: "T" }),
   /outcome is unknown.*check before retrying/);
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   if ((opts.method || "GET") === "POST" && url.endsWith("/git/refs")) {
     const payload = JSON.parse(opts.body);
     return jsonResponse(201, { ref: "refs/heads/other-branch", object: { sha: payload.sha } });

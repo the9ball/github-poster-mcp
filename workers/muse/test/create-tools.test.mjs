@@ -15,7 +15,6 @@ const { toolCreateIssue, toolCreatePullRequest, buildFooter, requireDeclaration,
 // ---- テスト用 env と fetch スタブ ----
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const env = {
-  ALLOWED_REPOS: "the9ball/.dotfiles,the9ball/github-poster-mcp",
   GITHUB_APP_ID: "6405395",
   GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
   GITHUB_INSTALLATION_ID: "12345",
@@ -27,6 +26,11 @@ function jsonResponse(status, obj) {
   return { ok: status >= 200 && status < 300, status, json: async () => obj, text: async () => JSON.stringify(obj) };
 }
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   calls.push({ url, opts });
   if (url.includes("/access_tokens")) {
     return jsonResponse(201, { token: "test-token", expires_at: new Date(Date.now() + 3600e3).toISOString() });
@@ -106,7 +110,7 @@ console.log("footer join PASS");
 
 // ---- Issue 作成: 拒否系 (GitHub へは投げない) ----
 calls.length = 0;
-await assert.rejects(() => toolCreateIssue(env, { repo: "the9ball/sandbox", title: "t", body: "b", ...DECL }), /allowlist/);
+await assert.rejects(() => toolCreateIssue(env, { repo: "the9ball/sandbox", title: "t", body: "b", ...DECL }), /installation/);
 await assert.rejects(() => toolCreateIssue(env, { repo: "the9ball/.dotfiles", title: "t", body: "b", implemented_by: "Muse", involved_ais: ["Muse"] }), /task_id/);
 await assert.rejects(() => toolCreateIssue(env, { repo: "the9ball/.dotfiles", title: "t", body: "b", task_id: " ", implemented_by: "Muse", involved_ais: ["Muse"] }), /task_id/);
 await assert.rejects(() => toolCreateIssue(env, { repo: "the9ball/.dotfiles", title: "", body: "b", ...DECL }), /title/);
@@ -135,7 +139,7 @@ console.log("create pull request (default base) PASS");
 
 // ---- PR 作成: 拒否系 ----
 calls.length = 0;
-await assert.rejects(() => toolCreatePullRequest(env, { repo: "the9ball/sandbox", title: "p", body: "b", head: "feat-x", ...DECL }), /allowlist/);
+await assert.rejects(() => toolCreatePullRequest(env, { repo: "the9ball/sandbox", title: "p", body: "b", head: "feat-x", ...DECL }), /installation/);
 await assert.rejects(() => toolCreatePullRequest(env, { repo: "the9ball/.dotfiles", title: "p", body: "b", head: "feat-x", task_id: "T", implemented_by: "Muse", involved_ais: [] }), /involved_ais/);
 await assert.rejects(() => toolCreatePullRequest(env, { repo: "the9ball/.dotfiles", title: "p", body: "b", head: "feat-x", task_id: "T", implemented_by: "Muse", involved_ais: [" "] }), /involved_ais/);
 await assert.rejects(() => toolCreatePullRequest(env, { repo: "the9ball/.dotfiles", title: "p", body: "b", head: "feat-x", task_id: "T", implemented_by: "Muse", involved_ais: ["Dot"] }), /implemented_by must be included in involved_ais/);
@@ -148,6 +152,11 @@ console.log("create pull request rejection PASS");
 const originalFetch = globalThis.fetch;
 // 応答の読み取り (json) に失敗するケース
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   if (url.endsWith("/issues")) {
     return { ok: true, status: 201, json: async () => { throw new Error("unexpected end of JSON input"); }, text: async () => "" };
   }
@@ -159,6 +168,11 @@ await assert.rejects(
 );
 // 送信時の通信失敗 (fetch 自体が投げる) ケース
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   if (url.endsWith("/pulls")) throw new Error("network error");
   return originalFetch(url, opts);
 };
@@ -171,6 +185,11 @@ console.log("unknown outcome error PASS");
 
 // ---- 5xx 応答 (JSON) も結果不明として案内する: 4xx では案内しない ----
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   if (url.endsWith("/issues")) return jsonResponse(502, { message: "Bad Gateway" });
   return originalFetch(url, opts);
 };
@@ -179,6 +198,11 @@ await assert.rejects(
   /check before retrying/
 );
 globalThis.fetch = async (url, opts = {}) => {
+  if (url.startsWith("https://api.github.com/installation/repositories?")) {
+    return Response.json({ total_count: 2, repositories: [
+      { full_name: "the9ball/.dotfiles" }, { full_name: "the9ball/github-poster-mcp" },
+    ] });
+  }
   if (url.endsWith("/issues")) return jsonResponse(422, { message: "Validation Failed" });
   return originalFetch(url, opts);
 };
