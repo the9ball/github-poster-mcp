@@ -244,7 +244,8 @@ function withFooter(body, decl) {
 async function writeAudit(env, audit, kvId) {
   console.log(JSON.stringify({ audit }));
   if (!env.AUDIT) return;
-  const key = `audit:${audit.ts}:${kvId}`;
+  // 同じミリ秒に同じ ID を記録しても上書きしないよう、操作ごとに一意にする (再試行では同じキー)。
+  const key = `audit:${audit.ts}:${kvId}:${crypto.randomUUID()}`;
   const value = JSON.stringify(audit);
   for (let attempt = 1; ; attempt++) {
     try {

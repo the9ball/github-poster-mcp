@@ -232,7 +232,8 @@ async function writeAudit(env, audit, props, kvId) {
   const entry = { ...audit, oauth_login: (props && props.login) || null };
   console.log(JSON.stringify({ audit: entry }));
   if (!env.AUDIT) return;
-  const key = `audit:${entry.ts}:${kvId}`;
+  // 同じミリ秒に同じ ID を記録しても上書きしないよう、操作ごとに一意にする (再試行では同じキー)。
+  const key = `audit:${entry.ts}:${kvId}:${crypto.randomUUID()}`;
   const value = JSON.stringify(entry);
   for (let attempt = 1; ; attempt++) {
     try {

@@ -26,11 +26,11 @@ console.log = (line) => logs.push(line);
 console.error = (line) => errors.push(line);
 
 // failures 回だけ失敗する KV でコメントを投稿する
-async function run(failures) {
+async function run(failures, saved = new Map(), kv = true) {
   posts = logs.length = errors.length = 0;
-  const saved = new Map();
   let puts = 0;
-  const env = { AUDIT: { put: async (k, v) => { if (++puts <= failures) throw new Error("kv down"); saved.set(k, v); } } };
+  const keys = new Set();
+  const env = !kv ? {} : { AUDIT: { put: async (k, v) => { keys.add(k); if (++puts <= failures) throw new Error("kv down"); saved.set(k, v); } } };
   const res = await handleMcp(env, { json: async () => ({
     jsonrpc: "2.0", id: 1, method: "tools/call",
     params: { name: "github_post_comment", arguments: { repo: "the9ball/x", number: 1, body: "SECRET-BODY", task_id: "T-1" } },
@@ -41,6 +41,7 @@ async function run(failures) {
   assert.equal(env.auditFailures, undefined, "shared env must stay untouched");
   assert.ok(![...logs, ...errors, ...saved.values()].join().includes("SECRET-BODY"));
   assert.equal(JSON.parse(logs[0]).audit.task_id, "T-1");
+  assert.ok(keys.size <= 1, "retries reuse the same key");
   return { saved, puts, content: res.result.content };
 }
 
@@ -61,9 +62,32 @@ const record = JSON.parse(errors[0]);
 assert.equal(record.audit_persist_failed, "kv down");
 assert.equal(record.audit.comment_id, 77);
 
+// 同じ時刻・同じ ID の 2 操作は、上書きされずに 2 件残る。
+const RealDate = Date;
+const fixed = Date.now();
+globalThis.Date = class extends RealDate {
+  constructor(...args) { super(...(args.length ? args : [fixed])); }
+  static now() { return fixed; }
+};
+const both = new Map();
+await run(0, both);
+await run(0, both);
+globalThis.Date = RealDate;
+assert.equal(both.size, 2);
+assert.equal(new Set([...both.values()].map((v) => JSON.parse(v).ts)).size, 1);
+
+// KV がない環境 (プレビューなど) では console だけに残し、失敗扱いにしない。
+const noKv = await run(0, new Map(), false);
+assert.equal(noKv.puts, 0);
+assert.equal(noKv.content.length, 1);
+assert.equal(logs.length, 1);
+assert.equal(errors.length, 0);
+
 // 監査ログの控えが消えたり、自動ログが戻ったりする設定変更を検出する。
 const toml = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
 assert.match(toml, /^\[\[kv_namespaces\]\]\nbinding = "AUDIT"$/m);
 assert.match(toml, /^\[observability\.logs\]\nenabled = true\ninvocation_logs = false\nhead_sampling_rate = 1$/m);
+assert.match(toml, /^\[observability\.traces\]\nenabled = false$/m);
+assert.match(toml, /^redact_query_string = true$/m);
 
 process.stdout.write("audit tests passed\n");
