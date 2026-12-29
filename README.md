@@ -246,7 +246,11 @@
   マスクするが、ワークフローが誤って出力した認証情報や内部情報は残り
   得る) ため、取得したログをそのまま公開の場所へ貼らないこと。
 - 監査ログ: 依頼元・repo・番号・コメント ID・task_id・時刻のメタデータのみ (本文なし)。
-  AUDIT KV binding があれば永続化、なければ console ログ。
+  AUDIT KV に期限なしで保存し、控えを Workers Logs に 7 日間残す。KV への保存は
+  3 回まで試し、それでも失敗したら `audit_persist_failed` としてログに残して、
+  ツールの結果でも知らせる (GitHub への書き込みは成立しているので、エラーにはしない)。
+  プレビューには KV がなく、console 出力だけになる。
+- Workers Logs: リクエストごとの自動ログ (invocation logs) とトレースは止める。
 
 ## コミット用クライアントスクリプト
 
@@ -315,7 +319,8 @@ OAuth 2.1 接続にそのまま使うものではない。今回 Dot 側に別�
 1. Worker `github-poster-mcp` を作成し、workers/muse/ をルートディレクトリとしてデプロイする。
 2. secret を登録する: GITHUB_APP_ID / GITHUB_APP_PRIVATE_KEY (A-5 の pem の中身) /
    AGENT_TOKEN (長いランダム文字列を生成して登録。Muse 側の MCP 接続設定にも同じ値を使う)。
-3. 必要なら監査ログ用 KV namespace を作り、wrangler.toml の binding を有効化する。
+3. 監査ログ用 KV namespace は、初回のデプロイ時に自動で作られる (デプロイ用トークンに
+   Workers KV Storage の編集権限が必要)。
 
 ### C. 疎通確認 (Muse が実施)
 
@@ -326,7 +331,7 @@ OAuth 2.1 接続にそのまま使うものではない。今回 Dot 側に別�
 ### D. Dot の作成系 4 ツール (配備後に別途確認)
 
 - 所有者が認可した配備後、新しい Dot MCP セッションで OAuth を確認し、
-  initialize / tools/list / github_get_capabilities から version 0.2.12 以降、
+  initialize / tools/list / github_get_capabilities から version 0.2.13 以降、
   github_create_issue / github_create_pull_request / github_create_commit /
   github_create_branch を含む 28 ツールの公開と引数、対象リポジトリの
   インストール範囲を確認する。PR マージやレビュー提出は公開されていない。

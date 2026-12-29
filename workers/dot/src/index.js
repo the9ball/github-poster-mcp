@@ -231,7 +231,26 @@ function requireNumber(number) {
 async function writeAudit(env, audit, props, kvId) {
   const entry = { ...audit, oauth_login: (props && props.login) || null };
   console.log(JSON.stringify({ audit: entry }));
-  if (env.AUDIT) { try { await env.AUDIT.put(`audit:${entry.ts}:${kvId}`, JSON.stringify(entry)); } catch (_) { /* PoC: 失敗しても投稿は成立扱い */ } }
+  if (!env.AUDIT) return;
+  // 同じミリ秒に同じ ID を記録しても上書きしないよう、操作ごとに一意にする (再試行では同じキー)。
+  const key = `audit:${entry.ts}:${kvId}:${crypto.randomUUID()}`;
+  const value = JSON.stringify(entry);
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await env.AUDIT.put(key, value);
+      return;
+    } catch (e) {
+      if (attempt < 3) {
+        await new Promise((resolve) => setTimeout(resolve, attempt * 200));
+        continue;
+      }
+      // GitHub への書き込みは完了しているので、エラーにすると二重投稿を招く。
+      // 記録をログに残し、呼び出し元へは結果とあわせて知らせる。
+      console.error(JSON.stringify({ audit_persist_failed: String(e && e.message || e), key, audit: entry }));
+      if (env.auditFailures) env.auditFailures.push(key);
+      return;
+    }
+  }
 }
 
 // REST 呼び出し (GET / POST / PATCH / DELETE)。書き込み送信後に結果が分からない失敗は
@@ -2477,7 +2496,7 @@ async function handleMcp(env, req, props) {
     return jsonRpcResult(msg.id, {
       protocolVersion: "2025-03-26",
       capabilities: { tools: {} },
-      serverInfo: { name: "github-poster-mcp", version: "0.2.12" },
+      serverInfo: { name: "github-poster-mcp", version: "0.2.13" },
     });
   }
   if (msg.method === "ping") return jsonRpcResult(msg.id, {});
@@ -2485,6 +2504,7 @@ async function handleMcp(env, req, props) {
   if (msg.method === "tools/list") return jsonRpcResult(msg.id, { tools: TOOLS });
   if (msg.method === "tools/call") {
     const { name, arguments: args } = msg.params || {};
+    env = { ...env, auditFailures: [] };
     try {
       let out;
       if (name === "github_post_comment") out = await toolPostComment(env, args, props);
@@ -2516,7 +2536,11 @@ async function handleMcp(env, req, props) {
       else if (name === "github_get_workflow_job_log") out = await toolGetWorkflowJobLog(env, args, props);
       else if (name === "github_get_capabilities") out = await toolGetCapabilities(env);
       else throw new Error(`unknown tool: ${name}`);
-      return jsonRpcResult(msg.id, { content: [{ type: "text", text: JSON.stringify(out) }] });
+      const content = [{ type: "text", text: JSON.stringify(out) }];
+      if (env.auditFailures.length) {
+        content.push({ type: "text", text: `The operation succeeded; do not retry it. Its audit record could not be saved to KV (${env.auditFailures.join(", ")}). Tell the owner to copy it from Workers Logs within 7 days.` });
+      }
+      return jsonRpcResult(msg.id, { content });
     } catch (e) {
       return jsonRpcResult(msg.id, { content: [{ type: "text", text: String(e && e.message || e) }], isError: true });
     }

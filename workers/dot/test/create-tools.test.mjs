@@ -60,7 +60,7 @@ for (const body of ["fixture body", "fixture body\n", "fixture body\n\n\n", "x\n
   const { key, entry } = audit[0];
   const { ts, ...fields } = entry;
   assert.ok(Number.isFinite(Date.parse(ts)));
-  assert.equal(key, `audit:${ts}:111`);
+  assert.ok(key.startsWith(`audit:${ts}:111:`));
   assert.deepEqual(fields, { agent: "dot", tool: "github_create_issue", repo, number: 42, issue_id: 111, url: issueUrl, ...decl, oauth_login: "test-owner" });
 }
 console.log("create issue: MCP route, footer, OAuth audit PASS");
@@ -145,7 +145,7 @@ for (const base of ["main", undefined]) {
   assert.deepEqual(JSON.parse(postRequests()[0].opts.body), { title: args.title, body: args.body + "\n\n" + footer, head: "feat-x", base: "main", draft: true });
   assert.equal(audit.length, 1);
   const { ts, ...fields } = audit[0].entry;
-  assert.equal(audit[0].key, `audit:${ts}:222`);
+  assert.ok(audit[0].key.startsWith(`audit:${ts}:222:`));
   assert.deepEqual(fields, { agent: "dot", tool: "github_create_pull_request", repo, number: 7, pr_id: 222, url: prUrl, ...decl, head: "feat-x", base: "main", oauth_login: "test-owner" });
 }
 for (const [change, expected] of [
@@ -205,7 +205,7 @@ assert.deepEqual(JSON.parse(comment.content[0].text), { id: 333, url: commentUrl
 assert.deepEqual(JSON.parse(postRequests()[0].opts.body), { body: commentArgs.body });
 assert.equal(audit.length, 1);
 const { ts: commentTs, ...commentAudit } = audit[0].entry;
-assert.equal(audit[0].key, `audit:${commentTs}:333`);
+assert.ok(audit[0].key.startsWith(`audit:${commentTs}:333:`));
 assert.deepEqual(commentAudit, { agent: "dot", tool: "github_post_comment", repo, number: 42, comment_id: 333, url: commentUrl, task_id: "comment-33", oauth_login: "test-owner" });
 for (const [reply, expected] of [
   [() => Response.json({}, { status: 201 }), /outcome is unknown.*check before retrying/],
