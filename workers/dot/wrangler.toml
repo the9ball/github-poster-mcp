@@ -45,8 +45,9 @@ GITHUB_CLIENT_ID = "Ov23li2eSmSHBww7Drq2"
 
 # 必須シークレットの名前だけを宣言する。値は Cloudflare の画面で設定し、ここには書かない。
 # 未設定のものがあると、デプロイは不足している名前を表示して失敗する。
-# 同じ名前を [vars] に書かない (デプロイするとシークレットが消える)。手順は README.md の B を参照。
+# 同じ名前を [vars] に書かない (重複としてデプロイが失敗する)。手順は README.md の B を参照。
 # GITHUB_INSTALLATION_ID は任意なので含めない (インストールが 1 件なら自動選択される)。
+# 必要なら [vars] に書くか、画面で Secret として設定する (画面で追加した平文の変数は消える)。
 [secrets]
 required = ["GITHUB_APP_PRIVATE_KEY", "GITHUB_CLIENT_SECRET"]
 
