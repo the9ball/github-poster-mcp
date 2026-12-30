@@ -316,11 +316,37 @@ OAuth 2.1 接続にそのまま使うものではない。今回 Dot 側に別�
 
 ### B. Cloudflare 側 (案内時に実施)
 
-1. Worker `github-poster-mcp` を作成し、workers/muse/ をルートディレクトリとしてデプロイする。
-2. secret を登録する: GITHUB_APP_ID / GITHUB_APP_PRIVATE_KEY (A-5 の pem の中身) /
-   AGENT_TOKEN (長いランダム文字列を生成して登録。Muse 側の MCP 接続設定にも同じ値を使う)。
-3. 監査ログ用 KV namespace は、初回のデプロイ時に自動で作られる (デプロイ用トークンに
+1. Cloudflare の画面で Worker `github-poster-muse` を作成する (中身はテンプレートのままでよい)。
+2. 下の「シークレットの設定・更新」に従って、必須のシークレットを登録する。登録前や Worker が
+   まだない状態では、次のデプロイは失敗する。
+3. workers/muse/ をルートディレクトリとしてデプロイする。
+4. 監査ログ用 KV namespace は、初回のデプロイ時に自動で作られる (デプロイ用トークンに
    Workers KV Storage の編集権限が必要)。
+
+#### シークレットの設定・更新
+
+必須の名前は各 `wrangler.toml` の `secrets.required` で管理し、値は Cloudflare の画面で
+手作業で設定する。値はリポジトリにも Terraform にも置かず、控えはパスワードマネージャーに保存する。
+
+| Worker | 名前 | 値の入手元 |
+|---|---|---|
+| dot / muse | `GITHUB_APP_PRIVATE_KEY` | 各 GitHub App の Private keys で生成した .pem の中身全体 |
+| dot | `GITHUB_CLIENT_SECRET` | GitHub OAuth App の Client secrets |
+| muse | `AGENT_TOKEN` | 自分で生成した長いランダム文字列。Muse 側の MCP 接続設定と同じ値 |
+
+1. Cloudflare の Workers & Pages で対象の Worker (`github-poster-dot` または
+   `github-poster-muse`) を開き、Settings → Variables and Secrets へ進む。
+2. 新規なら Add で種類に Secret を選び、名前と値を入れる。更新なら対象の Edit で値を入れ直す。
+3. Deploy を押すと反映される。
+4. 接続して読み取り系ツールを 1 回実行し、動くことを確認する。`GITHUB_CLIENT_SECRET` は
+   認可のときにだけ使うので、dot を接続し直して確認する。
+5. 秘密鍵と Client secret は、確認が済んでから GitHub 側の古いものを削除する。
+   `AGENT_TOKEN` は切り替えた時点で古い値が使えなくなるので、Muse 側もすぐに更新する。
+
+必須のシークレットを増やすときは、先に画面で値を設定してから `secrets.required` に名前を足す。
+宣言は名前の確認だけに使われ、設定済みの値は変えない。未設定の名前があるとデプロイは失敗し、
+それまでのバージョンが動き続ける。シークレットと同じ名前を `[vars]` に書くと、
+デプロイ時に値が消えるので書かない。
 
 ### C. 疎通確認 (Muse が実施)
 
