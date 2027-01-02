@@ -90,11 +90,27 @@ globalThis.fetch = async (url, opts = {}) => {
   if (url === `${R}/pulls/20`) return jsonResponse(200, PR_20);
   if (url === `${R}/pulls/22`) return jsonResponse(200, { ...PR_11, id: 2200, number: 999, head: { ref: "number-mismatch", sha: SHA_HEAD } });
   if (url.startsWith(`${R}/pulls/`)) return jsonResponse(404, { message: "Not Found" });
+  if (url === "https://api.github.com/graphql") {
+    assert.equal(opts.method, "POST");
+    assert.equal(opts.redirect, "manual");
+    const { query, variables } = JSON.parse(opts.body);
+    assert.equal(query, "query($ids: [ID!]!) { nodes(ids: $ids) { __typename ... on IssueComment { id repository { nameWithOwner } issue { number } pullRequest { number } isMinimized minimizedReason } } }");
+    assert.deepEqual(Object.keys(variables), ["ids"]);
+    assert.ok(variables.ids.length <= 20 && variables.ids.length > 0);
+    if (variables.ids.includes("PARTIAL")) return jsonResponse(200, {
+      data: { nodes: [null] }, errors: [{ type: "FORBIDDEN" }],
+    });
+    return jsonResponse(200, { data: { nodes: variables.ids.map(id => ({
+      id, __typename: "IssueComment", repository: { nameWithOwner: id === "N102" ? "other/repo" : "the9ball/.dotfiles" },
+      issue: { number: 7 }, pullRequest: id.startsWith("L") ? { number: 24 } : null,
+      isMinimized: true, minimizedReason: "resolved",
+    })) } });
+  }
   if (url.startsWith(`${R}/issues/7/comments`)) {
     // API は常に古い順 (昇順) で返す
     return jsonResponse(200, [
-      { id: 101, html_url: "https://example.invalid/c101", user: { login: "the9ball" }, body: "first comment", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" },
-      { id: 102, html_url: "https://example.invalid/c102", user: { login: "muse" }, body: "second comment", created_at: "2026-01-02T00:00:00Z", updated_at: "2026-01-02T00:00:00Z" },
+      { id: 101, node_id: "N101", html_url: "https://example.invalid/c101", user: { login: "the9ball" }, body: "first comment", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" },
+      { id: 102, node_id: "N102", html_url: "https://example.invalid/c102", user: { login: "muse" }, body: "second comment", created_at: "2026-01-02T00:00:00Z", updated_at: "2026-01-02T00:00:00Z" },
     ]);
   }
   if (url.startsWith(`${R}/issues/12/comments`)) {
@@ -111,6 +127,16 @@ globalThis.fetch = async (url, opts = {}) => {
       body: `comment ${i + 1}`, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z",
     }));
     return jsonResponse(200, all.slice((page - 1) * 100, page * 100));
+  }
+  if (url.startsWith(`${R}/issues/24/comments`)) {
+    const page = Number(new URL(url).searchParams.get("page"));
+    const length = page === 48 ? 1 : 100;
+    return jsonResponse(200, Array.from({ length }, (_, i) => ({
+      id: page * 100 + i, node_id: `L${page * 100 + i}`, body: "budgeted comment",
+    })));
+  }
+  if (url.startsWith(`${R}/issues/25/comments`)) {
+    return jsonResponse(200, [{ id: 201, node_id: "PARTIAL", body: "retained comment" }]);
   }
   if (url.startsWith(`${R}/issues/23/comments`)) {
     // 常に満ページ (100 件) を返す: 上限 100 ページに達したらエラーになることの検証用
@@ -274,6 +300,8 @@ assert.equal(list.limit, 30);
 assert.deepEqual(list.comments.map((c) => c.id), [101, 102]);
 assert.equal(list.comments[0].body, "first comment");
 assert.equal(list.comments[0].body_truncated, false);
+assert.deepStrictEqual(list.comments.map(c => [c.node_id, c.isMinimized, c.minimizedReason]), [["N101", true, "resolved"], ["N102", null, null]]);
+assert.deepEqual(JSON.parse(calls.find(c => c.url === "https://api.github.com/graphql").opts.body).variables.ids, ["N101", "N102"]);
 assert.ok(calls[0].url.includes("per_page=100") && calls[0].url.includes("page=1"), "fetch pages through the comments in ascending order");
 assert.ok(!calls[0].url.includes("direction"), "no direction parameter is sent (the endpoint ignores it)");
 const limited = await toolListIssueComments(env, { repo: "the9ball/.dotfiles", number: 7, limit: 1 }, props);
@@ -282,6 +310,7 @@ assert.equal(limited.count, 1);
 assert.equal(limited.total_count, 2);
 assert.equal(limited.truncated, true);
 assert.deepEqual(limited.comments.map((c) => c.id), [102]);
+assert.deepEqual(JSON.parse(calls.filter(c => c.url === "https://api.github.com/graphql").at(-1).opts.body).variables.ids, ["N102"]);
 console.log("list issue comments PASS");
 
 // ---- list_issue_comments: 総数が limit を超えても直近を時系列順で返す (ページング回帰) ----
@@ -293,17 +322,35 @@ assert.equal(paged.truncated, true);
 assert.deepEqual(paged.comments.map((c) => c.id), Array.from({ length: 30 }, (_, i) => 1221 + i));
 assert.equal(calls.filter((c) => c.url.includes("/issues/21/comments")).length, 3);
 console.log("list issue comments paging PASS");
-// ---- list_issue_comments: 上限 100 ページに達したらエラーにする (P3-6) ----
+// ---- list_issue_comments: 外部 subrequest 予算に達したら未完の結果を拒否する (P3-6) ----
 await assert.rejects(
   () => toolListIssueComments(env, { repo: "the9ball/.dotfiles", number: 23 }, props),
-  /exceeded the maximum number of pages/
+  /incomplete REST pagination or request failure/
 );
 console.log("list issue comments max pages PASS");
+
+// ---- REST first, then enrich only returned nodes up to the remaining budget ----
+resetCalls();
+const budgeted = await toolListIssueComments(env, { repo: "the9ball/.dotfiles", number: 24, limit: 100 });
+assert.equal(budgeted.total_count, 4701);
+assert.equal(budgeted.comments.length, 100);
+assert.equal(calls.filter(c => c.url.includes("/issues/24/comments")).length, 48);
+const enrichmentCalls = calls.filter(c => c.url === "https://api.github.com/graphql");
+assert.equal(enrichmentCalls.length, 1);
+assert.deepEqual(JSON.parse(enrichmentCalls[0].opts.body).variables.ids, budgeted.comments.slice(0, 20).map(c => c.node_id));
+assert.ok(budgeted.comments.slice(0, 20).every(c => c.isMinimized === true));
+assert.ok(budgeted.comments.slice(20).every(c => c.isMinimized === null && c.minimizedReason === null));
+const partialRead = await toolListIssueComments(env, { repo: "the9ball/.dotfiles", number: 25 });
+assert.equal(partialRead.comments[0].body, "retained comment");
+assert.equal(partialRead.comments[0].node_id, "PARTIAL");
+assert.equal(partialRead.comments[0].isMinimized, null);
+console.log("list issue comments partial/budget enrichment PASS");
 
 // ---- list_issue_comments: 長い本文は切り詰めて示す ----
 const longList = await toolListIssueComments(env, { repo: "the9ball/.dotfiles", number: 12 }, props);
 assert.equal(longList.comments[0].body.length, 4000);
 assert.equal(longList.comments[0].body_truncated, true);
+assert.deepStrictEqual([longList.comments[0].node_id, longList.comments[0].isMinimized, longList.comments[0].minimizedReason], [null, null, null]);
 console.log("list issue comments truncation PASS");
 
 // ---- list_issue_comments: limit の検証と、配列でない応答 ----
@@ -474,14 +521,19 @@ await assert.rejects(() => toolGetFileContents(env, { repo: "the9ball/sandbox", 
 await assert.rejects(() => toolGetBranch(env, { repo: "the9ball/sandbox", branch: "main" }, props), /installation/);
 console.log("read tools installation PASS");
 
-// ---- 読み取り専用であること: 認証以外の呼び出しはすべて GET で、監査ログも書かない ----
+// ---- 読み取り専用であること: 認証以外は GET と固定 query のみ で、監査ログも書かない ----
 assert.ok(allCalls.length > 0);
 for (const c of allCalls) {
   if (c.url.includes("/access_tokens")) continue;
-  assert.equal(c.method, "GET", `read tools must only GET: ${c.url}`);
+  if (c.url === "https://api.github.com/graphql") {
+    assert.equal(c.method, "POST");
+    assert.match(JSON.parse(c.opts.body).query, /^query\(\$ids: \[ID!\]!\) \{ nodes/);
+    continue;
+  }
+  assert.equal(c.method, "GET", `other read tools must only GET: ${c.url}`);
 }
 assert.equal(auditPuts.length, 0);
-console.log("read tools are read-only (GET only, no audit) PASS");
+console.log("read tools are read-only (GET and fixed query only, no audit) PASS");
 
 // ---- handleMcp の分岐: 読み取りツールが実際に届く ----
 resetCalls();
@@ -500,12 +552,17 @@ assert.equal(routedIssue.result.isError, undefined);
 assert.equal(JSON.parse(routedIssue.result.content[0].text).number, 7);
 console.log("handleMcp route PASS");
 
-// ---- 読み取り専用であること (再確認): ルーティング経由も含め全呼び出しが GET のみ ----
+// ---- 読み取り専用であること (再確認): ルーティング経由も含め全読み取り呼び出しが GET と固定 query のみ ----
 for (const c of allCalls) {
   if (c.url.includes("/access_tokens")) continue;
-  assert.equal(c.method, "GET", `read tools must only GET: ${c.url}`);
+  if (c.url === "https://api.github.com/graphql") {
+    assert.equal(c.method, "POST");
+    assert.match(JSON.parse(c.opts.body).query, /^query\(\$ids: \[ID!\]!\) \{ nodes/);
+    continue;
+  }
+  assert.equal(c.method, "GET", `other read tools must only GET: ${c.url}`);
 }
 assert.equal(auditPuts.length, 0);
-console.log("read tools are read-only (all calls, GET only) PASS");
+console.log("read tools are read-only (all calls, GET and fixed query only) PASS");
 
 console.log("read-tools test PASS (all)");

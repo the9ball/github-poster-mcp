@@ -3,12 +3,12 @@
 // コメント投稿・Issue / PR 作成・bot 名義コミット・ブランチ作成・本文更新・
 // Ready / Draft 切り替え・Issue クローズ・コメント編集・PR クローズ・
 // ブランチ削除・ラベル付与 / 取り外し・ラベル作成・PR の base 変更・
-// ブランチマージ・ブランチ先端の force 更新と、Issue / PR・コメント・
+// ブランチマージ・ブランチ先端の force 更新・PR の bot コメントの折り畳み / 解除と、Issue / PR・コメント・
 // チェック結果・ファイル内容・ブランチ先端・Actions の実行状況と
 // ジョブログの照会と対応範囲の照会 (読み取り専用) を依頼する。
 // GitHub App の秘密鍵は Worker の secret にのみ置く。
 //
-// PoC スコープ: App 1 つ (Muse) / ツール 28 本 (github_post_comment,
+// PoC スコープ: App 1 つ (Muse) / ツール 30 本 (github_post_comment,
 // github_create_issue, github_create_pull_request, github_create_commit,
 // github_create_branch, github_update_issue_body,
 // github_update_pull_request_body, github_set_pull_request_draft,
@@ -16,6 +16,7 @@
 // github_delete_branch, github_add_labels, github_remove_label,
 // github_create_label, github_change_pull_request_base, github_merge_branch,
 // github_force_update_branch, github_get_issue, github_get_pull_request,
+// github_minimize_comments, github_unminimize_comments,
 // github_list_issue_comments, github_get_pull_request_checks,
 // github_get_file_contents, github_get_branch,
 // github_list_workflow_runs, github_get_workflow_run,
@@ -82,25 +83,38 @@ async function signJwt(env) {
   return `${signingInput}.${b64url(sig)}`;
 }
 
-async function getInstallationToken(env) {
+async function getInstallationToken(env, budget) {
   const now = Date.now();
-  if (TOKEN_CACHE.token && TOKEN_CACHE.expiresAt - now > 120000) return TOKEN_CACHE.token;
+  if (TOKEN_CACHE.token && TOKEN_CACHE.expiresAt - now > 120000) {
+    if (budget) Object.assign(budget, TOKEN_CACHE);
+    return TOKEN_CACHE.token;
+  }
   const jwt = await signJwt(env);
   const headers = { Authorization: `Bearer ${jwt}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp" };
   let installationId = env.GITHUB_INSTALLATION_ID;
   if (!installationId) {
-    const res = await fetch("https://api.github.com/app/installations", { headers });
-    if (!res.ok) throw new Error(`list installations failed: ${res.status}`);
-    const list = await res.json();
+    const res = budget
+      ? await commentFetch(budget, "/app/installations", { method: "GET", headers })
+      : await fetch("https://api.github.com/app/installations", { headers });
+    if (!res.ok || (budget && res.stop)) throw new Error(`list installations failed: ${res.status ?? "unconfirmed"}`);
+    const list = budget ? res.data : await res.json();
     if (!Array.isArray(list) || list.length !== 1) throw new Error("set GITHUB_INSTALLATION_ID unless exactly one installation exists");
     installationId = String(list[0].id);
   }
   if (!/^[1-9][0-9]*$/.test(installationId)) throw new Error("invalid installation ID");
-  const res = await fetch(`https://api.github.com/app/installations/${installationId}/access_tokens`, { method: "POST", headers });
-  if (!res.ok) throw new Error(`create installation token failed: ${res.status} ${await res.text()}`);
-  const data = await res.json();
+  const tokenPath = `/app/installations/${installationId}/access_tokens`;
+  const res = budget ? await commentFetch(budget, tokenPath, { method: "POST", headers })
+    : await fetch(`https://api.github.com${tokenPath}`, { method: "POST", headers });
+  if (!res.ok || (budget && res.stop)) {
+    throw new Error(budget ? "installation token not confirmed" : `create installation token failed: ${res.status} ${await res.text()}`);
+  }
+  const data = budget ? res.data : await res.json();
+  if (budget && (typeof data?.token !== "string" || !data.token || !(new Date(data.expires_at).getTime() - Date.now() > 120000))) {
+    throw new Error("installation token not confirmed");
+  }
   TOKEN_CACHE.token = data.token;
   TOKEN_CACHE.expiresAt = new Date(data.expires_at).getTime();
+  if (budget) Object.assign(budget, TOKEN_CACHE);
   return data.token;
 }
 
@@ -134,16 +148,17 @@ async function getBotIdentity(env) {
 
 // ---- 共通バリデーション ----
 // Never cache membership. Discard incomplete or inconsistent snapshots.
-async function installationRepos(env) {
-  const token = await getInstallationToken(env);
+async function installationRepos(env, budget) {
+  const token = await getInstallationToken(env, budget);
   const headers = { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp" };
   const names = new Map();
   let total;
   for (let page = 1; ; page++) {
-    const res = await fetch(`https://api.github.com/installation/repositories?per_page=100&page=${page}`,
+    const path = `/installation/repositories?per_page=100&page=${page}`;
+    const res = budget ? await commentRequest(budget, path) : await fetch(`https://api.github.com${path}`,
       { method: "GET", headers, redirect: "manual" });
-    if (!res.ok) throw new Error(`list installation repositories failed: ${res.status}`);
-    const { total_count, repositories } = await res.json();
+    if (!res.ok || (budget && (res.stop || !res.data))) throw new Error(`list installation repositories failed: ${res.status ?? "unconfirmed"}`);
+    const { total_count, repositories } = budget ? res.data : await res.json();
     if (page === 1) total = total_count;
     if (!Number.isSafeInteger(total) || total < 0 || total !== total_count ||
         !Array.isArray(repositories) || repositories.length !== Math.min(100, total - names.size)) {
@@ -160,12 +175,12 @@ async function installationRepos(env) {
   }
 }
 
-async function requireAllowedRepo(env, requested) {
+async function requireAllowedRepo(env, requested, budget) {
   // Only fold ASCII input and use GitHub's spelling in requests and audit logs.
   if (typeof requested !== "string" || /[^a-zA-Z0-9_./-]/.test(requested)) {
     throw new Error("repo not in installation");
   }
-  const repo = (await installationRepos(env)).get(requested.toLowerCase());
+  const repo = (await installationRepos(env, budget)).get(requested.toLowerCase());
   if (!repo) throw new Error("repo not in installation");
   return repo;
 }
@@ -256,9 +271,9 @@ async function writeAudit(env, audit, kvId) {
         await new Promise((resolve) => setTimeout(resolve, attempt * 200));
         continue;
       }
-      // GitHub への書き込みは完了しているので、エラーにすると二重投稿を招く。
+      // 既存の書き込み結果や一括操作の件別結果をエラーに変えると、二重書き込みを招く。
       // 記録をログに残し、呼び出し元へは結果とあわせて知らせる。
-      console.error(JSON.stringify({ audit_persist_failed: String(e && e.message || e), key, audit }));
+      console.error(JSON.stringify({ audit_persist_failed: ["github_minimize_comments", "github_unminimize_comments"].includes(audit.tool) ? "KV_WRITE_FAILED" : String(e && e.message || e), key, audit }));
       if (env.auditFailures) env.auditFailures.push(key);
       return;
     }
@@ -1637,9 +1652,207 @@ async function toolGetPullRequest(env, args) {
   };
 }
 
+// The comment operations share one per-call external budget. Other tools are unchanged.
+const COMMENT_REQUEST_LIMIT = 50;
+const COMMENT_BATCH_LIMIT = 10;
+const COMMENT_NODE_QUERY = "query($id: ID!) { node(id: $id) { __typename ... on IssueComment { id repository { nameWithOwner } pullRequest { id number } author { __typename login ... on Bot { databaseId } } isMinimized minimizedReason viewerCanMinimize viewerCanUnminimize } } }";
+const COMMENT_STATE_QUERY = "query($ids: [ID!]!) { nodes(ids: $ids) { __typename ... on IssueComment { id repository { nameWithOwner } issue { number } pullRequest { number } isMinimized minimizedReason } } }";
+const COMMENT_MINIMIZE = "mutation($id: ID!) { minimizeComment(input: { subjectId: $id, classifier: RESOLVED }) { minimizedComment { __typename ... on IssueComment { id isMinimized minimizedReason } } } }";
+const COMMENT_UNMINIMIZE = "mutation($id: ID!) { unminimizeComment(input: { subjectId: $id }) { unminimizedComment { __typename ... on IssueComment { id isMinimized minimizedReason } } } }";
+
+function sameAscii(a, b) {
+  return typeof a === "string" && typeof b === "string" && !/[^\x20-\x7e]/.test(a) &&
+    !/[^\x20-\x7e]/.test(b) && a.toLowerCase() === b.toLowerCase();
+}
+function validCommentNodeId(value) {
+  return typeof value === "string" && value.length > 0 && value.length <= 256 && !/[\s\p{Cc}]/u.test(value);
+}
+function commentInput(args) {
+  const { repo, number, comments, task_id } = args || {};
+  const exactKeys = (obj, keys) => obj && typeof obj === "object" && !Array.isArray(obj) &&
+    Object.keys(obj).length === keys.length && keys.every(key => Object.hasOwn(obj, key));
+  const positive = n => Number.isSafeInteger(n) && n > 0;
+  if (!exactKeys(args, ["repo", "number", "comments", "task_id"]) || typeof repo !== "string" ||
+      !positive(number) || !Array.isArray(comments) || comments.length < 1 || comments.length > COMMENT_BATCH_LIMIT ||
+      typeof task_id !== "string" || !task_id.trim() || task_id.length > 128 || /[\p{Cc}\u2028\u2029]/u.test(task_id)) {
+    throw new Error("invalid comment batch (required repo, number, 1..10 comments and single-line task_id)");
+  }
+  const ids = new Set(), nodes = new Set();
+  for (const c of comments) {
+    if (!exactKeys(c, ["id", "node_id", "expected_author"]) || !positive(c.id) || !validCommentNodeId(c.node_id) ||
+        typeof c.expected_author !== "string" || !/^[A-Za-z0-9-]{1,95}\[[Bb][Oo][Tt]\]$(?![\s\S])/.test(c.expected_author) ||
+        c.expected_author.length > 100 || ids.has(c.id) || nodes.has(c.node_id)) {
+      throw new Error("invalid or duplicate comment identity (expected REST bot login)");
+    }
+    ids.add(c.id);
+    nodes.add(c.node_id);
+  }
+  return args;
+}
+
+// Never return/log a raw upstream response or follow a redirect on these routes.
+async function commentFetch(budget, path, opts) {
+  if (budget.stop || budget.remaining <= 0) return { sent: false, stop: "BUDGET_OR_STOP" };
+  budget.remaining--;
+  try {
+    const res = await fetch(`https://api.github.com${path}`, { ...opts, redirect: "manual" });
+    const header = name => res.headers?.get(name) ?? null;
+    let data;
+    try { data = await res.json(); } catch { /* malformed response */ }
+    const errors = Array.isArray(data?.errors) ? data.errors : [];
+    const globalError = /rate[_ -]?limit|bad credentials|authentication required|requires authentication|must authenticate/i;
+    const globalTypes = ["RATE_LIMITED", "UNAUTHENTICATED", "UNAUTHORIZED"];
+    const limited = res.status === 401 || res.status === 429 || header("retry-after") !== null ||
+      errors.some(e => globalTypes.includes(e?.type) || globalTypes.includes(e?.extensions?.code) || globalError.test(e?.message || "")) ||
+      globalError.test(data?.message || "");
+    const stop = limited ? "GLOBAL_FAILURE" : header("x-ratelimit-remaining") === "0" ? "REMAINING_ZERO" : null;
+    if (stop) budget.stop = true;
+    return { sent: true, ok: res.ok, status: res.status, data, stop };
+  } catch {
+    budget.stop = true;
+    return { sent: true, stop: "COMMUNICATION_FAILED" };
+  }
+}
+
+async function commentRequest(budget, path, query, variables) {
+  if (budget.expiresAt - Date.now() <= 120000) {
+    budget.stop = true;
+    return { sent: false, stop: "TOKEN_REFRESH_REQUIRED" };
+  }
+  const headers = { Authorization: `Bearer ${budget.token}`, Accept: "application/vnd.github+json", "User-Agent": "github-poster-mcp" };
+  if (query) headers["Content-Type"] = "application/json";
+  return commentFetch(budget, path, query
+    ? { method: "POST", headers, body: JSON.stringify({ query, variables }) }
+    : { method: "GET", headers });
+}
+function graphData(response) {
+  const data = response.data;
+  return response.ok && data && (data.errors === undefined || Array.isArray(data.errors) && data.errors.length === 0)
+    ? data.data : null;
+}
+function commentState(node) {
+  return typeof node?.isMinimized === "boolean" && (node.minimizedReason === null || typeof node.minimizedReason === "string")
+    ? { isMinimized: node.isMinimized, minimizedReason: node.minimizedReason } : null;
+}
+function commentOnPr(node, c, repo, number, pr, rest) {
+  return node?.__typename === "IssueComment" && node.id === c.node_id && sameAscii(node.repository?.nameWithOwner, repo) &&
+    node.pullRequest?.id === pr.node_id && node.pullRequest.number === number && node.author?.__typename === "Bot" &&
+    typeof node.author.login === "string" && sameAscii(node.author.login + "[bot]", rest.user.login) && Number.isSafeInteger(node.author.databaseId) &&
+    node.author.databaseId > 0 && node.author.databaseId === rest.user.id && commentState(node);
+}
+function commentRestMatches(rest, c, repo, number) {
+  return rest?.id === c.id && rest.node_id === c.node_id &&
+    sameAscii(rest.issue_url, `https://api.github.com/repos/${repo}/issues/${number}`) &&
+    rest.user?.type === "Bot" && Number.isSafeInteger(rest.user.id) && rest.user.id > 0 &&
+    sameAscii(rest.user.login, c.expected_author);
+}
+
+async function toolMinimizeComments(env, args, minimize) {
+  const { repo: requestedRepo, number, comments, task_id } = commentInput(args);
+  const budget = { remaining: COMMENT_REQUEST_LIMIT, stop: false };
+  const repo = await requireAllowedRepo(env, requestedRepo, budget);
+  const prResponse = await commentRequest(budget, `/repos/${repo}/pulls/${number}`);
+  const pr = prResponse.data;
+  if (!prResponse.ok || prResponse.stop || pr?.number !== number || !validCommentNodeId(pr.node_id) ||
+      !sameAscii(pr.base?.repo?.full_name, repo)) throw new Error("PR identity or authorization not confirmed");
+  // Reserve REST + query + mutation + possible readback for every item before any mutation.
+  if (budget.remaining < comments.length * 4) throw new Error("comment batch exceeds external request budget");
+  const operation = minimize ? "minimize" : "unminimize";
+  const results = [];
+  let lastMutation = null;
+  for (const [index, c] of comments.entries()) {
+    let before = null;
+    const result = (ok, changed, reason, state = null) => ({
+      index, id: c.id, node_id: c.node_id, ok, changed,
+      isMinimized: state?.isMinimized ?? null, minimizedReason: state?.minimizedReason ?? null, reason,
+    });
+    const process = async () => {
+      if (budget.stop) return result(false, false, "NOT_ATTEMPTED");
+      // Wait before the REST/GraphQL identity and state recheck, not after it.
+      if (lastMutation !== null) {
+        const wait = lastMutation + 1000 - Date.now();
+        if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+      }
+      const restResponse = await commentRequest(budget, `/repos/${repo}/issues/comments/${c.id}`);
+      const rest = restResponse.data;
+      if (restResponse.stop || restResponse.status >= 500 || (restResponse.status >= 300 && restResponse.status < 400) ||
+          (!restResponse.ok && ![403, 404].includes(restResponse.status)) || !rest || typeof rest !== "object") {
+        budget.stop = true;
+        return result(false, false, "NOT_ATTEMPTED");
+      }
+      if (!restResponse.ok || !commentRestMatches(rest, c, repo, number)) return result(false, false, "TARGET_NOT_CONFIRMED");
+      const readNode = () => commentRequest(budget, "/graphql", COMMENT_NODE_QUERY, { id: c.node_id });
+      const queried = await readNode();
+      const data = graphData(queried);
+      const statusAllowed = queried.status === 200 || [403, 404].includes(queried.status);
+      const rawData = queried.data?.data;
+      const errorsBeforeWrite = queried.data?.errors;
+      // A partial node or unexpected HTTP status is not a confirmed per-item refusal.
+      const noNodeData = queried.status === 200 ? rawData?.node === null
+        : rawData === undefined || rawData === null || rawData?.node === null;
+      const refused = noNodeData &&
+        ((Array.isArray(errorsBeforeWrite) && errorsBeforeWrite.length > 0 &&
+          errorsBeforeWrite.every(e => ["FORBIDDEN", "NOT_FOUND"].includes(e?.type))) ||
+          ([403, 404].includes(queried.status) && errorsBeforeWrite === undefined &&
+            typeof queried.data?.message === "string"));
+      const complete = queried.status === 200 && data && Object.hasOwn(data, "node") &&
+        (data.node === null || typeof data.node === "object" && !Array.isArray(data.node));
+      if (queried.stop || !statusAllowed || (!refused && !complete)) {
+        budget.stop = true;
+        return result(false, false, "NOT_ATTEMPTED");
+      }
+      const node = data?.node;
+      if (!commentOnPr(node, c, repo, number, pr, rest)) return result(false, false, "TARGET_NOT_CONFIRMED");
+      before = commentState(node);
+      // Idempotent no-ops and protected categories precede permission checks.
+      if (node.isMinimized === minimize) return result(true, false, "NO_CHANGE", before);
+      if (!minimize && !sameAscii(node.minimizedReason, "resolved")) return result(false, false, "PROTECTED_REASON", before);
+      if ((minimize ? node.viewerCanMinimize : node.viewerCanUnminimize) !== true) return result(false, false, "PERMISSION_DENIED", before);
+      lastMutation = Date.now();
+      const mutation = await commentRequest(budget, "/graphql", minimize ? COMMENT_MINIMIZE : COMMENT_UNMINIMIZE, { id: c.node_id });
+      if (!mutation.sent) return result(false, false, "NOT_ATTEMPTED", before);
+      const field = minimize ? "minimizeComment" : "unminimizeComment";
+      const payload = graphData(mutation)?.[field]?.[minimize ? "minimizedComment" : "unminimizedComment"];
+      // The final available rate-limit unit can be a confirmed success; stop only subsequent writes.
+      if ((!mutation.stop || mutation.stop === "REMAINING_ZERO") && payload?.__typename === "IssueComment" &&
+          payload.id === c.node_id && commentState(payload) && payload.isMinimized === minimize &&
+          (!minimize || sameAscii(payload.minimizedReason, "resolved"))) {
+        return result(true, true, "CHANGED", commentState(payload));
+      }
+      let observed = null;
+      const errors = mutation.data?.errors;
+      if (!mutation.stop && (mutation.ok || [403, 404].includes(mutation.status)) && mutation.data?.data?.[field] === null &&
+          Array.isArray(errors) && errors.length > 0 && errors.every(e => ["FORBIDDEN", "NOT_FOUND"].includes(e?.type))) {
+        const readback = await readNode();
+        const actual = graphData(readback)?.node;
+        if (commentOnPr(actual, c, repo, number, pr, rest)) {
+          observed = commentState(actual);
+          if (!readback.stop && observed.isMinimized === before.isMinimized && observed.minimizedReason === before.minimizedReason) {
+            return result(false, false, "REJECTED", observed);
+          }
+        }
+      }
+      budget.stop = true;
+      return result(null, null, "OUTCOME_UNKNOWN", observed);
+    };
+    const entry = await process();
+    results.push(entry);
+    const audit = { ts: new Date().toISOString(), agent: env.AGENT_NAME || "muse",
+      tool: minimize ? "github_minimize_comments" : "github_unminimize_comments", repo, number, task_id, ...entry };
+    await writeAudit(env, audit, c.id);
+  }
+  return { repo, number, operation, results, count: results.length,
+    succeeded: results.filter(r => r.ok === true).length,
+    failed: results.filter(r => r.ok === false && r.reason !== "NOT_ATTEMPTED").length,
+    changed_count: results.filter(r => r.changed === true).length,
+    unknown_count: results.filter(r => r.ok === null).length,
+    not_attempted_count: results.filter(r => r.reason === "NOT_ATTEMPTED").length };
+}
+
 async function toolListIssueComments(env, args) {
   const { repo: requestedRepo, number } = args || {};
-  const repo = await requireAllowedRepo(env, requestedRepo);
+  const budget = { remaining: COMMENT_REQUEST_LIMIT, stop: false };
+  const repo = await requireAllowedRepo(env, requestedRepo, budget);
   if (!Number.isInteger(number) || number <= 0) throw new Error("number must be a positive integer");
   const limit = args && args.limit !== undefined ? args.limit : 30;
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
@@ -1654,11 +1867,9 @@ async function toolListIssueComments(env, args) {
   const MAX_PAGES = 100;
   const all = [];
   for (let page = 1; page <= MAX_PAGES; page++) {
-    const data = await getFromGitHub(
-      env,
-      `/repos/${repo}/issues/${number}/comments?per_page=${PER_PAGE}&page=${page}`,
-      "comment list lookup"
-    );
+    const response = await commentRequest(budget, `/repos/${repo}/issues/${number}/comments?per_page=${PER_PAGE}&page=${page}`);
+    if (!response.ok) throw new Error("github comment list lookup: incomplete REST pagination or request failure");
+    const data = response.data;
     if (!Array.isArray(data)) throw new Error("github comment list lookup: the response was not a list");
     for (const c of data) {
       if (!c || typeof c.id !== "number") {
@@ -1668,6 +1879,9 @@ async function toolListIssueComments(env, args) {
       const bodyTruncated = rawBody.length > MAX_COMMENT_BODY_CHARS;
       all.push({
         id: c.id,
+        node_id: validCommentNodeId(c.node_id) ? c.node_id : null,
+        isMinimized: null,
+        minimizedReason: null,
         url: c.html_url || null,
         author: readAuthorLogin(c),
         created_at: c.created_at || null,
@@ -1682,6 +1896,21 @@ async function toolListIssueComments(env, args) {
     }
   }
   const comments = all.slice(-limit);
+  // Best-effort enrichment of returned records only; never lose the complete REST list.
+  const toCheck = comments.filter(c => c.node_id && all.filter(other => other.node_id === c.node_id).length === 1);
+  for (let i = 0; i < toCheck.length && !budget.stop && budget.remaining > 0; i += 20) {
+    const batch = toCheck.slice(i, i + 20);
+    const response = await commentRequest(budget, "/graphql", COMMENT_STATE_QUERY, { ids: batch.map(c => c.node_id) });
+    const nodes = (!response.stop || response.stop === "REMAINING_ZERO") ? graphData(response)?.nodes : null;
+    if (!Array.isArray(nodes) || nodes.length !== batch.length) continue;
+    for (const [index, c] of batch.entries()) {
+      const node = nodes[index];
+      if (node?.__typename === "IssueComment" && node.id === c.node_id && sameAscii(node.repository?.nameWithOwner, repo) &&
+          (node.pullRequest ? node.pullRequest.number === number : node.issue?.number === number) && commentState(node)) {
+        Object.assign(c, commentState(node));
+      }
+    }
+  }
   return { number, count: comments.length, total_count: all.length, truncated: all.length > comments.length, limit, comments };
 }
 
@@ -2462,9 +2691,30 @@ const TOOLS = [{
     },
     required: ["repo", "number"],
   },
-}, {
+}, ...["minimize", "unminimize"].map(operation => ({
+  name: `github_${operation}_comments`,
+  description: operation === "minimize"
+    ? "Minimize 1..10 explicitly identified PR conversation bot comments, always as RESOLVED; already minimized comments are unchanged. Verify authorization and eligibility yourself. User comments, inline review comments, and ordinary issue comments are refused. Results are individual; do not retry unknown outcomes without checking GitHub."
+    : "Unminimize 1..10 explicitly identified PR conversation bot comments currently minimized as RESOLVED, including those minimized by another tool. Already visible comments are unchanged. For rollback pass only changed=true or separately confirmed targets, not no-ops; provenance is not checked by this tool. Verify authorization and eligibility yourself. User, inline, ordinary issue and other-category comments are refused; check GitHub before retrying unknown outcomes.",
+  inputSchema: {
+    type: "object", additionalProperties: false,
+    properties: {
+      repo: { type: "string", description: "owner/name" },
+      number: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "pull request number" },
+      comments: { type: "array", minItems: 1, maxItems: COMMENT_BATCH_LIMIT, items: {
+        type: "object", additionalProperties: false,
+        properties: {
+          id: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+          node_id: { type: "string", minLength: 1, maxLength: 256 },
+          expected_author: { type: "string", pattern: "^[A-Za-z0-9-]+\\[[Bb][Oo][Tt]\\]$", maxLength: 100, description: "REST bot login including [bot]" },
+        }, required: ["id", "node_id", "expected_author"],
+      } },
+      task_id: { type: "string", minLength: 1, maxLength: 128 },
+    }, required: ["repo", "number", "comments", "task_id"],
+  },
+})), {
   name: "github_list_issue_comments",
-  description: "List the most recent comments on a GitHub issue or pull request (the issue comments endpoint covers both), as this agent's GitHub App bot. Read-only (GET only, no audit log). repo must be in the GitHub App installation. The comments endpoint always returns comments oldest first, so the Worker pages through all of them and keeps the most recent ones: limit (1..100, default 30) caps how many of the most recent comments are returned, in chronological order (oldest first). The result reports total_count and sets truncated: true when older comments were omitted. A comment body longer than 4000 chars is truncated and marked with body_truncated: true.",
+  description: "List the most recent comments on a GitHub issue or pull request (the issue comments endpoint covers both), as this agent's GitHub App bot. Read-only (REST GET plus fixed GraphQL node query, no mutation or audit log). node_id is included; isMinimized and minimizedReason are null if unconfirmed. repo must be in the GitHub App installation. The comments endpoint always returns comments oldest first, so the Worker pages through all of them and keeps the most recent ones: limit (1..100, default 30) caps how many of the most recent comments are returned, in chronological order (oldest first). The result reports total_count and sets truncated: true when older comments were omitted. A comment body longer than 4000 chars is truncated and marked with body_truncated: true.",
   inputSchema: {
     type: "object",
     properties: {
@@ -2561,7 +2811,7 @@ async function handleMcp(env, req) {
     return jsonRpcResult(msg.id, {
       protocolVersion: "2025-03-26",
       capabilities: { tools: {} },
-      serverInfo: { name: "github-poster-mcp", version: "0.2.11" },
+      serverInfo: { name: "github-poster-mcp", version: "0.2.14" },
     });
   }
   if (msg.method === "ping") return jsonRpcResult(msg.id, {});
@@ -2592,6 +2842,7 @@ async function handleMcp(env, req) {
       else if (name === "github_force_update_branch") out = await toolForceUpdateBranch(env, args);
       else if (name === "github_get_issue") out = await toolGetIssue(env, args);
       else if (name === "github_get_pull_request") out = await toolGetPullRequest(env, args);
+      else if (name === "github_minimize_comments" || name === "github_unminimize_comments") out = await toolMinimizeComments(env, args, name === "github_minimize_comments");
       else if (name === "github_list_issue_comments") out = await toolListIssueComments(env, args);
       else if (name === "github_get_pull_request_checks") out = await toolGetPullRequestChecks(env, args);
       else if (name === "github_get_file_contents") out = await toolGetFileContents(env, args);
@@ -2603,7 +2854,9 @@ async function handleMcp(env, req) {
       else throw new Error(`unknown tool: ${name}`);
       const content = [{ type: "text", text: JSON.stringify(out) }];
       if (env.auditFailures.length) {
-        content.push({ type: "text", text: `The operation succeeded; do not retry it. Its audit record could not be saved to KV (${env.auditFailures.join(", ")}). Tell the owner to copy it from Workers Logs within 7 days.` });
+        if (name === "github_minimize_comments" || name === "github_unminimize_comments") {
+          content.push({ type: "text", text: "The audit record could not be saved to KV. Use the per-item results; check GitHub before retrying." });
+        } else content.push({ type: "text", text: `The operation succeeded; do not retry it. Its audit record could not be saved to KV (${env.auditFailures.join(", ")}). Tell the owner to copy it from Workers Logs within 7 days.` });
       }
       return jsonRpcResult(msg.id, { content });
     } catch (e) {

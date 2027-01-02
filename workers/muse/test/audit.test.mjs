@@ -57,7 +57,8 @@ for (const failures of [0, 2]) {
 const lost = await run(Infinity);
 assert.equal(lost.puts, 3);
 assert.equal(lost.content.length, 2);
-assert.match(lost.content[1].text, /do not retry/);
+assert.match(lost.content[1].text, /The operation succeeded; do not retry/);
+assert.doesNotMatch(lost.content[1].text, /per-item results/, "single-write tools retain their original warning");
 const record = JSON.parse(errors[0]);
 assert.equal(record.audit_persist_failed, "kv down");
 assert.equal(record.audit.comment_id, 77);

@@ -64,6 +64,8 @@ const expectedTools = [
   "github_force_update_branch",
   "github_get_issue",
   "github_get_pull_request",
+  "github_minimize_comments",
+  "github_unminimize_comments",
   "github_list_issue_comments",
   "github_get_pull_request_checks",
   "github_get_file_contents",
@@ -73,12 +75,13 @@ const expectedTools = [
   "github_get_workflow_job_log",
   "github_get_capabilities",
 ];
-assert.deepEqual(caps.tools, expectedTools);
+assert.equal(caps.tools.length, 30);
+assert.deepStrictEqual(caps.tools, expectedTools);
 const listed = await handleMcp(env, { json: async () => ({ jsonrpc: "2.0", id: 1, method: "tools/list" }) }, { login: "the9ball" });
-assert.deepEqual(listed.result.tools.map(t => t.name), expectedTools);
+assert.deepStrictEqual(listed.result.tools.map(t => t.name), expectedTools);
 assert.deepEqual(listed.result.tools.find(t => t.name === "github_create_issue").inputSchema.required, ["repo", "title", "body", "task_id", "implemented_by", "involved_ais"]);
 const initialized = await handleMcp(env, { json: async () => ({ jsonrpc: "2.0", id: 1, method: "initialize" }) }, { login: "the9ball" });
-assert.equal(initialized.result.serverInfo.version, "0.2.13");
+assert.equal(initialized.result.serverInfo.version, "0.2.14");
 for (const [name, required] of [
   ["github_create_pull_request", ["repo", "title", "body", "head", "task_id", "implemented_by", "involved_ais"]],
   ["github_create_commit", ["repo", "branch", "message_headline", "task_id", "implemented_by", "involved_ais", "expected_head_oid"]],
