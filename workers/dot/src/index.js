@@ -1473,7 +1473,7 @@ async function toolForceUpdateBranch(env, args, props) {
 // ---- 読み取り系ツール ----
 // muse Worker と同じ設計 (.dotfiles Issue #511): PAT の完全代替に向けた
 // 読み取り専用ツール群。書き込みは一切行わず、GitHub API の呼び出しは
-// すべて GET のみ。インストール範囲の制限は書き込み系と同様に適用する。
+// 原則 GET のみ (コメント状態取得の固定読み取り専用 GraphQL query の POST は例外)。インストール範囲の制限は書き込み系と同様に適用する。
 // 監査ログは書かない (github_get_capabilities と同じ扱いで、本文などの
 // 大きなデータもログへ残さない)。応答は、対象そのものであること
 // (番号・ID・SHA の一致) を確認してから整形して返し、確認できない
