@@ -19,15 +19,16 @@
   (自 App の bot の投稿のみ)、PR クローズ、ブランチ削除 (先端 OID 照合つき)、
   ラベル付与・取り外し、ラベル作成、PR の base 変更 (現在の base との照合つき)、
   ブランチマージ (デフォルトブランチを取り込み先にせず、先端 OID の照合つき)、
-  ブランチ先端の force 更新 (先端 OID の照合つき、デフォルトブランチを除く)
+  ブランチ先端の force 更新 (先端 OID の照合つき、デフォルトブランチを除く)、
+  PR Conversation の bot コメントの折り畳み / 解除
   と、読み取り専用ツール (Issue / PR の取得、コメント一覧、PR のチェック要約、
   ファイル内容の取得、ブランチ先端の照会、Actions の実行一覧・詳細・
   ジョブログの取得、対応範囲の照会
   github_get_capabilities) のみで、PR のマージ・auto-merge は含まない。dot 用
   Worker のツールはコメント投稿、Issue / PR 作成、bot 名義コミット、ブランチ作成、本文更新 (Issue / PR)、Ready / Draft 切り替え、
   Issue クローズ、コメント編集、PR クローズ、ブランチ削除、ラベル付与・取り外し、
-  ラベル作成、PR の base 変更、ブランチマージ、ブランチ先端の force 更新と
-  読み取り専用ツールであり、Muse と同じ全 28 ツールを公開する (ラベル作成は
+  ラベル作成、PR の base 変更、ブランチマージ、ブランチ先端の force 更新、PR Conversation の bot コメントの折り畳み / 解除と
+  読み取り専用ツールであり、Muse と同じ全 30 ツールを公開する (ラベル作成は
   運用ラベルの作成であり、リポジトリ設定の変更ではないため、書き込み系ツールと
   同様に両 Worker へ実装する)。照会が返すのは インストール対象と公開ツールの一覧
   であり、操作の認可や GitHub App のインストール権限を付与・保証するものではない。
@@ -178,11 +179,64 @@
   返す (冪等。更新 API は呼ばず、監査ログも書かない)。更新後は ref を
   読み戻し、先端が new_oid と一致することを確認してから成功とし、
   確認できない場合は結果不明として扱う (成功の監査ログも書かない)。
+- PR Conversation のコメント折り畳み / 解除 (`github_minimize_comments` /
+  `github_unminimize_comments`): 両 Worker の明示指定書き込みツール。
+  用途はローカルレビュー CLEAR 後・マージ判断直前に、最終サマリを残した上で
+  適格な中間エージェントコメントを畳むこと。ツールは対象選択・内容判断・認可
+  判断を行わない。依頼側が個別対象と操作の認可を確認すること。
+  入力は `repo`, PR `number`, `comments` (1〜10 件)、`task_id` (1〜128 文字の
+  非空一行)。コメント一覧から `id` (正の安全な整数)・`node_id` (不透明な
+  1〜256文字、空白/制御文字なし)・`expected_author` (REST の bot 名義、
+  `name[bot]`) を固定する。重複 ID/node ID、未知のキーや型違いは全体拒否。
+  ユーザー本人の名義で AI が投稿したコメントも含め、User / Organization 名義、
+  単体 Issue コメント、PR review 本体・inline・別リポジトリ/別 PR は対象外。
+  ユーザー名義を許す入力や任意分類はない。別経路で扱う判断は本ツールの認可外。
+  例: `{"repo":"owner/repo","number":17,"comments":[{"id":123,"node_id":"IC_example","expected_author":"example-app[bot]"}],"task_id":"example"}`。
+  実コミット・実コメントでの試験や配備は別途認可が必要。
+  インストール範囲全ページと PR の同一性を確認した上で、対象ごとに REST と
+  GraphQL で所属、著者型、著者名と数値 ID、コメント ID、状態を再照合する。
+  REST の bot login と GraphQL の Bot login に `[bot]` を付けた値を ASCII 大小
+  非区別で照合する。bot であることだけで操作認可や適格性を証明しない。
+  折り畳みは分類 RESOLVED 固定、解除は現在の分類 resolved
+  (ASCII 大小非区別) のみ。既に目的の状態なら権限フラグにかかわらず no-op。
+  他分類の既折り畳みは minimize で変更せず、unminimize でも解除しない。
+  実際の書き込みには対応する viewerCanMinimize / viewerCanUnminimize が true
+  であることが必要。通常の unminimize は本ツール以外が RESOLVED で畳んだ
+  適格コメントも解除できる。minimize を取り消すときは changed=true だった対象か、
+  当該操作を別記録で確認した対象だけを渡し、no-op は除く。由来はツールが検査しない。
+  各結果の `index` (0始まり), id, node_id, ok, changed, isMinimized,
+  minimizedReason, reason を返す。ok/changed が true/true は確認済み変更、
+  true/false は no-op、false/false は確定拒否または NOT_ATTEMPTED、
+  null/null は結果不明。状態は確認できた観測値のみで、確認不能時は null。
+  結果不明の観測状態は書き込みの成否を保証しない。件数 count, succeeded,
+  failed, changed_count, unknown_count, not_attempted_count も返し、部分成功を
+  全件成功扱いしない。reason は固定コードで本文/生エラー/token を返さない。
+  認証・レート制限・結果不明時は残りを NOT_ATTEMPTED として停止する。
+  mutation 結果が不明な場合は再送せず現状を照会してユーザー判断を仰ぐ。
+  FORBIDDEN / NOT_FOUND だけのエラーかつ対象 field が null で、読み戻して
+  同じ対象の状態・分類が変わらないときのみ確定拒否として続ける。
+  レート残量0が正常な確認済み成功応答に付いた場合は成功を保持して残りを停止。
+  外部 subrequest 予算は1呼び出しにつき50以下 (Workers Free)。
+  冷時 token 最大2、installation 各 page、PR 1件、対象ごとの REST/query/
+  mutation/必要時readback 最大4件。単一 installation page・10件なら
+  通常成功34件、最悪44件。全 install page の照合後に残り4件/対象の
+  予算を確保できなければ最初の mutation 前に拒否する。11件以上は分割し、
+  結果不明・全体停止時には分割した次の呼び出しへも自動で進まない。
+  固定 token を使用し更新必要なら停止、redirect は拒否する。mutation は直列で
+  前回送信から1秒以上間隔をあけてから次の REST/query 照合を行う。
+  原子的比較更新ではなく、直前照合と mutation の間の他経路更新を完全には防げない。
+  各件の結果確定後に本文なしの個別監査 (拒否/no-op/不明/未試行含む) を保存する。
+  KV は最大30 put (1件3回)；切断・中断時に完全保存は保証しない。
+  監査失敗時は件別結果と固定警告を返す。監査失敗だけを理由に書き込みを再送しない。
+  OAuth scope や GitHub App 権限は変更しない。配備後、既存 OAuth token でも
+  新しい書き込みツールが利用可能になる場合がある。権限の実際の可否は未実測。
+  両 Worker で新機能の配備・ライブ確認が済むまでは運用規約の完了としない。
 - 読み取り系ツール (github_get_issue / github_get_pull_request /
   github_list_issue_comments / github_get_pull_request_checks /
   github_get_file_contents / github_get_branch): PAT の完全代替に向けた
   読み取り専用ツール群。両 Worker に実装する。書き込みは一切行わず、
-  GitHub API の呼び出しはすべて GET のみで、インストール範囲の制限は
+  GitHub API の呼び出しは REST GET のみ (コメント一覧の固定 GraphQL 読み取り
+  query は POST を使うが mutation ではない) で、インストール範囲の制限は
   書き込み系と同様に適用する。監査ログは書かない
   (github_get_capabilities と同じ扱いで、本文などの大きなデータも
   ログへ残さない)。応答は対象そのものであること (番号・ID・SHA の一致)
@@ -194,6 +248,13 @@
   (一覧 API は古い順固定のため全件をページングして集め、総数
   total_count と古い側の切り捨ての有無 truncated を明示する)。
   本文が 4000 文字を超えるコメントは切り詰めて body_truncated で示す。
+  コメント一覧には追加で `node_id` (REST の不透明な ID、取得不能なら null)、
+  `isMinimized` と `minimizedReason` を返す。返却するコメントの node ID のみを
+  最大20件ずつ固定 GraphQL query で読み、型・ID・所属リポジトリ・PR/Issue 番号
+  を確認できた状態だけ返す。権限不足、異常応答、予算不足等は状態2項目を null
+  として REST の結果を維持し、null は未折り畳みの意味ではない。
+  コメント一覧でも1呼び出しの外部 subrequest は50以下 (後述)。REST 全ページを
+  優先し、一覧が完結しない場合は成功扱いしない。追加 query は監査も不要。
   チェック要約は PR の head コミットに対する check runs (名前・状態・
   結論) と combined status (状態と個別ステータス) の要約のみで、
   workflow run のログは含まない (後述の未決事項)。check runs と個別
@@ -248,7 +309,8 @@
 - 監査ログ: 依頼元・repo・番号・コメント ID・task_id・時刻のメタデータのみ (本文なし)。
   AUDIT KV に期限なしで保存し、控えを Workers Logs に 7 日間残す。KV への保存は
   3 回まで試し、それでも失敗したら `audit_persist_failed` としてログに残して、
-  ツールの結果でも知らせる (GitHub への書き込みは成立しているので、エラーにはしない)。
+  ツールの結果でも知らせる (単一操作の成功はエラーにはしない。折り畳み / 解除は
+  一括の成功を主張せず、書き込み結果は件別結果を参照する)。
   プレビューには KV がなく、console 出力だけになる。
 - Workers Logs: リクエストごとの自動ログ (invocation logs) とトレースは止める。
 
@@ -364,9 +426,9 @@ OAuth 2.1 接続にそのまま使うものではない。今回 Dot 側に別�
 ### D. Dot の作成系 4 ツール (配備後に別途確認)
 
 - 所有者が認可した配備後、新しい Dot MCP セッションで OAuth を確認し、
-  initialize / tools/list / github_get_capabilities から version 0.2.13 以降、
+  initialize / tools/list / github_get_capabilities から version 0.2.14 以降、
   github_create_issue / github_create_pull_request / github_create_commit /
-  github_create_branch を含む 28 ツールの公開と引数、対象リポジトリの
+  github_create_branch を含む 30 ツールの公開と引数、対象リポジトリの
   インストール範囲を確認する。PR マージやレビュー提出は公開されていない。
 - 書き込み試験には別途所有者の承認を得て、承認済みの公開テスト用リポジトリに
   一意な task_id とテスト用タイトル・本文、implemented_by / involved_ais を渡し、

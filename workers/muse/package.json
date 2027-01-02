@@ -3,5 +3,5 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "scripts": { "test": "node test/keyconv.test.mjs && node test/audit.test.mjs && node test/create-tools.test.mjs && node test/commit-tools.test.mjs && node test/client-create-commit.test.mjs && node test/capabilities.test.mjs && node test/write-tools.test.mjs && node test/edit-close-delete-tools.test.mjs && node test/label-tools.test.mjs && node test/change-base-tools.test.mjs && node test/merge-branch-tools.test.mjs && node test/force-update-tools.test.mjs && node test/read-tools.test.mjs && node test/actions-tools.test.mjs" }
+  "scripts": { "test": "node test/keyconv.test.mjs && node test/audit.test.mjs && node test/create-tools.test.mjs && node test/commit-tools.test.mjs && node test/client-create-commit.test.mjs && node test/capabilities.test.mjs && node test/write-tools.test.mjs && node test/edit-close-delete-tools.test.mjs && node test/label-tools.test.mjs && node test/change-base-tools.test.mjs && node test/merge-branch-tools.test.mjs && node test/force-update-tools.test.mjs && node test/read-tools.test.mjs && node test/actions-tools.test.mjs && node test/minimize-comments.test.mjs" }
 }
